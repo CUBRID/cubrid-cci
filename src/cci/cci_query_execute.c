@@ -188,6 +188,7 @@ static int bind_value_to_net_buf (T_NET_BUF * net_buf, T_CCI_U_TYPE u_type, void
 				  bool set_default_value, bool typed_null);
 static int execute_array_info_decode (char *buf, int size, char flag, T_CCI_QUERY_RESULT ** qr, int *res_remain_size);
 static T_CCI_U_TYPE get_basic_utype (T_CCI_U_EXT_TYPE u_ext_type);
+static bool is_byte_type (T_CCI_U_TYPE u_type);
 static int parameter_info_decode (char *buf, int size, int num_param, T_CCI_PARAM_INFO ** res_param);
 static int decode_fetch_result (T_CON_HANDLE * con_handle, T_REQ_HANDLE * req_handle, char *result_msg_org,
 				char *result_msg_start, int result_msg_size);
@@ -1737,16 +1738,14 @@ qe_get_data (T_CON_HANDLE * con_handle, T_REQ_HANDLE * req_handle, int col_no, i
       u_ext_type = CCI_GET_RESULT_INFO_TYPE (req_handle->col_info, col_no);
     }
 
+  /*
+   * The CAS sends -1 as the size of a NULL. A size of 0 is a value with no bytes, which only BIT and BIT VARYING
+   * can have (B''), so 0 still means NULL for every other type, as before.
+   */
   NET_STR_TO_INT (data_size, col_value_p);
-  if (data_size <= 0)
+  if (data_size < 0 || (data_size == 0 && !is_byte_type (get_basic_utype (u_ext_type))))
     {
-      *indicator = -1;
-      if (a_type == CCI_A_TYPE_STR || a_type == CCI_A_TYPE_SET || a_type == CCI_A_TYPE_BLOB
-	  || a_type == CCI_A_TYPE_CLOB)
-	{
-	  *((void **) value) = NULL;
-	}
-      return 0;
+      goto null_value;
     }
 
   col_value_p += NET_SIZE_INT;
@@ -1754,15 +1753,10 @@ qe_get_data (T_CON_HANDLE * con_handle, T_REQ_HANDLE * req_handle, int col_no, i
     {
       char basic_type, set_type;
 
-      if (data_size <= NET_SIZE_BYTE)
+      /* The type comes in front of the value here, so the size counts its 1 or 2 bytes too. */
+      if (data_size < NET_SIZE_BYTE)
 	{
-	  *indicator = -1;
-	  if (a_type == CCI_A_TYPE_STR || a_type == CCI_A_TYPE_SET || a_type == CCI_A_TYPE_BLOB
-	      || a_type == CCI_A_TYPE_CLOB)
-	    {
-	      *((void **) value) = NULL;
-	    }
-	  return 0;
+	  goto null_value;
 	}
 
       NET_STR_TO_BYTE (basic_type, col_value_p);
@@ -1772,15 +1766,9 @@ qe_get_data (T_CON_HANDLE * con_handle, T_REQ_HANDLE * req_handle, int col_no, i
       if (CCI_NET_TYPE_HAS_2BYTES (basic_type))
 	{
 	  /* type encoded on 2 bytes */
-	  if (data_size <= NET_SIZE_BYTE)
+	  if (data_size < NET_SIZE_BYTE)
 	    {
-	      *indicator = -1;
-	      if (a_type == CCI_A_TYPE_STR || a_type == CCI_A_TYPE_SET || a_type == CCI_A_TYPE_BLOB
-		  || a_type == CCI_A_TYPE_CLOB)
-		{
-		  *((void **) value) = NULL;
-		}
-	      return 0;
+	      goto null_value;
 	    }
 
 	  NET_STR_TO_BYTE (set_type, col_value_p);
@@ -1793,6 +1781,11 @@ qe_get_data (T_CON_HANDLE * con_handle, T_REQ_HANDLE * req_handle, int col_no, i
 	{
 	  /* legacy server */
 	  u_ext_type = basic_type;
+	}
+
+      if (data_size == 0 && !is_byte_type (get_basic_utype (u_ext_type)))
+	{
+	  goto null_value;
 	}
     }
 
@@ -1857,6 +1850,14 @@ qe_get_data (T_CON_HANDLE * con_handle, T_REQ_HANDLE * req_handle, int col_no, i
     }
 
   return err_code;
+
+null_value:
+  *indicator = -1;
+  if (a_type == CCI_A_TYPE_STR || a_type == CCI_A_TYPE_SET || a_type == CCI_A_TYPE_BLOB || a_type == CCI_A_TYPE_CLOB)
+    {
+      *((void **) value) = NULL;
+    }
+  return 0;
 }
 
 int
@@ -7069,6 +7070,13 @@ get_basic_utype (T_CCI_U_EXT_TYPE u_ext_type)
     {
       return (T_CCI_U_TYPE) CCI_GET_COLLECTION_DOMAIN (u_ext_type);
     }
+}
+
+/* A value of a type that is sent as plain bytes can be empty, with a size of 0, and still not be NULL. */
+static bool
+is_byte_type (T_CCI_U_TYPE u_type)
+{
+  return (u_type == CCI_U_TYPE_BIT || u_type == CCI_U_TYPE_VARBIT);
 }
 
 static int

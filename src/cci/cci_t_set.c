@@ -132,8 +132,9 @@ t_set_get (T_SET * set, int index, T_CCI_A_TYPE a_type, void *value, int *indica
   ele_value_p = (char *) set->element[index - 1];
   u_type = t_set_element_type (set);
 
+  /* -1 is NULL. 0 is an empty BIT or BIT VARYING (B''), and NULL for any other type, as in qe_get_data(). */
   NET_STR_TO_INT (data_size, ele_value_p);
-  if (data_size <= 0)
+  if (data_size < 0 || (data_size == 0 && u_type != CCI_U_TYPE_BIT && u_type != CCI_U_TYPE_VARBIT))
     {
       *indicator = -1;
       if (a_type == CCI_A_TYPE_STR)
