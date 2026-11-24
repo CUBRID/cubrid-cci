@@ -155,7 +155,7 @@ t_set_get (T_SET * set, int index, T_CCI_A_TYPE a_type, void *value, int *indica
 			 false);
       break;
     case CCI_A_TYPE_INT:
-      err_code = qe_get_data_int ((T_CCI_U_TYPE) u_type, ele_value_p, value);
+      err_code = qe_get_data_int ((T_CCI_U_TYPE) u_type, ele_value_p, data_size, value);
       break;
     case CCI_A_TYPE_BIGINT:
       err_code = qe_get_data_bigint ((T_CCI_U_TYPE) u_type, ele_value_p, value);

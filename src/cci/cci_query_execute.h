@@ -462,7 +462,7 @@ extern int qe_get_data_str (T_VALUE_BUF * conv_val_buf, T_CCI_U_TYPE u_type, cha
 			    void *value, int *indicator, bool oracle_style_number_return);
 extern int qe_get_data_bigint (T_CCI_U_TYPE u_type, char *col_value_p, void *value);
 extern int qe_get_data_ubigint (T_CCI_U_TYPE u_type, char *col_value_p, void *value);
-extern int qe_get_data_int (T_CCI_U_TYPE u_type, char *col_value_p, void *value);
+extern int qe_get_data_int (T_CCI_U_TYPE u_type, char *col_value_p, int col_val_size, void *value);
 extern int qe_get_data_uint (T_CCI_U_TYPE u_type, char *col_value_p, void *value);
 extern int qe_get_data_float (T_CCI_U_TYPE u_type, char *col_value_p, void *value);
 extern int qe_get_data_double (T_CCI_U_TYPE u_type, char *col_value_p, void *value);

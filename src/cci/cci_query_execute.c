@@ -1825,7 +1825,7 @@ qe_get_data (T_CON_HANDLE * con_handle, T_REQ_HANDLE * req_handle, int col_no, i
       err_code = qe_get_data_ubigint (u_type, col_value_p, value);
       break;
     case CCI_A_TYPE_INT:
-      err_code = qe_get_data_int (u_type, col_value_p, value);
+      err_code = qe_get_data_int (u_type, col_value_p, data_size, value);
       break;
     case CCI_A_TYPE_UINT:
       err_code = qe_get_data_uint (u_type, col_value_p, value);
@@ -3350,7 +3350,7 @@ qe_get_data_str (T_VALUE_BUF * conv_val_buf, T_CCI_U_TYPE u_type, char *col_valu
       {
 	int data = 0;
 
-	qe_get_data_int (u_type, col_value_p, &data);
+	qe_get_data_int (u_type, col_value_p, col_val_size, &data);
 
 	if (hm_conv_value_buf_alloc (conv_val_buf, 128) < 0)
 	  {
@@ -3661,7 +3661,7 @@ qe_get_data_ubigint (T_CCI_U_TYPE u_type, char *col_value_p, void *value)
 }
 
 int
-qe_get_data_int (T_CCI_U_TYPE u_type, char *col_value_p, void *value)
+qe_get_data_int (T_CCI_U_TYPE u_type, char *col_value_p, int col_val_size, void *value)
 {
   int data = 0;
   int *temp_value = (int *) value;
@@ -3725,6 +3725,12 @@ qe_get_data_int (T_CCI_U_TYPE u_type, char *col_value_p, void *value)
 	NET_STR_TO_FLOAT (f_val, col_value_p);
 	data = (int) f_val;
       }
+      break;
+    case CCI_U_TYPE_BIT:
+    case CCI_U_TYPE_VARBIT:
+      /* CUBRID has no BOOLEAN, so a BIT(8) serves as one: 1 when the first byte is not 0, as JDBC getBoolean()
+       * and getObject() read it. An empty BIT is 0. */
+      data = (col_val_size > 0 && col_value_p[0] != 0) ? 1 : 0;
       break;
     default:
       return CCI_ER_TYPE_CONVERSION;
