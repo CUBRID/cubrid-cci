@@ -580,6 +580,16 @@ qe_execute (T_REQ_HANDLE * req_handle, T_CON_HANDLE * con_handle, char flag, int
   int shard_id;
   T_BROKER_VERSION broker_ver;
 
+  /* Every parameter has to be bound, or registered as OUT, before the statement goes to the server, as in JDBC.
+   * A parameter left unbound used to go as NULL. */
+  for (i = 0; i < req_handle->num_bind; i++)
+    {
+      if (req_handle->bind_mode[i] == CCI_PARAM_MODE_UNKNOWN)
+	{
+	  return CCI_ER_NOT_BIND;
+	}
+    }
+
   req_handle->is_fetch_completed = 0;
   QUERY_RESULT_FREE (req_handle);
 

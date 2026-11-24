@@ -4507,7 +4507,7 @@ cci_get_err_msg_internal (int error)
       return "Invalid T_CCI_A_TYPE value";
 
     case CCI_ER_NOT_BIND:
-      return "Not used";
+      return "Not all the parameters are bound";
 
     case CCI_ER_PARAM_NAME:
       return "Invalid T_CCI_DB_PARAM value";
