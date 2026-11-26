@@ -1700,17 +1700,17 @@ qe_fetch (T_REQ_HANDLE * req_handle, T_CON_HANDLE * con_handle, char flag, int r
   return 0;
 }
 
-int
-qe_get_data (T_CON_HANDLE * con_handle, T_REQ_HANDLE * req_handle, int col_no, int a_type, void *value, int *indicator)
+/*
+ * The value at col_no of the current tuple and its type: the column type of the result info, or, for
+ * a column whose type the CAS sends with every value (CCI_U_TYPE_NULL in the result info, and every
+ * column of a CALL), the 1 or 2 bytes of type in front of the value. *data_size is -1 for a NULL.
+ */
+static int
+get_column_value (T_REQ_HANDLE * req_handle, int col_no, T_CCI_U_EXT_TYPE * u_ext_type, char **value_p,
+		  int *data_size)
 {
   char *col_value_p;
-  T_CCI_U_EXT_TYPE u_ext_type;
-  T_CCI_U_TYPE u_type;
-  int data_size;
-  int err_code;
   int num_cols;
-  T_BROKER_VERSION broker_ver;
-  bool is_oracle_style_number_return = false;
 
   if (req_handle->is_closed)
     {
@@ -1741,62 +1741,121 @@ qe_get_data (T_CON_HANDLE * con_handle, T_REQ_HANDLE * req_handle, int col_no, i
 
   if (req_handle->stmt_type == CUBRID_STMT_CALL_SP)
     {
-      u_ext_type = CCI_U_TYPE_NULL;
+      *u_ext_type = CCI_U_TYPE_NULL;
     }
   else
     {
-      u_ext_type = CCI_GET_RESULT_INFO_TYPE (req_handle->col_info, col_no);
+      *u_ext_type = CCI_GET_RESULT_INFO_TYPE (req_handle->col_info, col_no);
     }
 
   /*
    * The CAS sends -1 as the size of a NULL. A size of 0 is a value with no bytes, which only BIT and BIT VARYING
    * can have (B''), so 0 still means NULL for every other type, as before.
    */
-  NET_STR_TO_INT (data_size, col_value_p);
-  if (data_size < 0 || (data_size == 0 && !is_byte_type (get_basic_utype (u_ext_type))))
+  NET_STR_TO_INT (*data_size, col_value_p);
+  if (*data_size < 0 || (*data_size == 0 && !is_byte_type (get_basic_utype (*u_ext_type))))
     {
-      goto null_value;
+      *data_size = -1;
+      return CCI_ER_NO_ERROR;
     }
 
   col_value_p += NET_SIZE_INT;
-  if (u_ext_type == CCI_U_TYPE_NULL)
+  if (*u_ext_type == CCI_U_TYPE_NULL)
     {
       char basic_type, set_type;
 
       /* The type comes in front of the value here, so the size counts its 1 or 2 bytes too. */
-      if (data_size < NET_SIZE_BYTE)
+      if (*data_size < NET_SIZE_BYTE)
 	{
-	  goto null_value;
+	  *data_size = -1;
+	  return CCI_ER_NO_ERROR;
 	}
 
       NET_STR_TO_BYTE (basic_type, col_value_p);
-      data_size -= NET_SIZE_BYTE;
+      *data_size -= NET_SIZE_BYTE;
       col_value_p += NET_SIZE_BYTE;
 
       if (CCI_NET_TYPE_HAS_2BYTES (basic_type))
 	{
 	  /* type encoded on 2 bytes */
-	  if (data_size < NET_SIZE_BYTE)
+	  if (*data_size < NET_SIZE_BYTE)
 	    {
-	      goto null_value;
+	      *data_size = -1;
+	      return CCI_ER_NO_ERROR;
 	    }
 
 	  NET_STR_TO_BYTE (set_type, col_value_p);
-	  data_size -= NET_SIZE_BYTE;
+	  *data_size -= NET_SIZE_BYTE;
 	  col_value_p += NET_SIZE_BYTE;
 
-	  u_ext_type = get_ext_utype_from_net_bytes ((T_CCI_U_TYPE) basic_type, (T_CCI_U_TYPE) set_type);
+	  *u_ext_type = get_ext_utype_from_net_bytes ((T_CCI_U_TYPE) basic_type, (T_CCI_U_TYPE) set_type);
 	}
       else
 	{
 	  /* legacy server */
-	  u_ext_type = basic_type;
+	  *u_ext_type = basic_type;
 	}
 
-      if (data_size == 0 && !is_byte_type (get_basic_utype (u_ext_type)))
+      if (*data_size == 0 && !is_byte_type (get_basic_utype (*u_ext_type)))
 	{
-	  goto null_value;
+	  *data_size = -1;
+	  return CCI_ER_NO_ERROR;
 	}
+    }
+
+  *value_p = col_value_p;
+  return CCI_ER_NO_ERROR;
+}
+
+/*
+ * The type of the value at col_no of the current tuple (see get_column_value), CCI_U_TYPE_NULL for a NULL.
+ * For a column of a CALL or of an expression of host variables, the result info holds no type, and this is
+ * the only way to learn the type of a value, as the JDBC driver learns it to build its object.
+ */
+int
+qe_get_data_type (T_REQ_HANDLE * req_handle, int col_no, T_CCI_U_TYPE * type)
+{
+  T_CCI_U_EXT_TYPE u_ext_type;
+  char *col_value_p = NULL;
+  int data_size;
+  int err_code;
+
+  *type = CCI_U_TYPE_NULL;
+  err_code = get_column_value (req_handle, col_no, &u_ext_type, &col_value_p, &data_size);
+  if (err_code < 0)
+    {
+      return err_code;
+    }
+  if (data_size >= 0)
+    {
+      *type = (T_CCI_U_TYPE) u_ext_type;
+    }
+  return CCI_ER_NO_ERROR;
+}
+
+int
+qe_get_data (T_CON_HANDLE * con_handle, T_REQ_HANDLE * req_handle, int col_no, int a_type, void *value, int *indicator)
+{
+  char *col_value_p = NULL;
+  T_CCI_U_EXT_TYPE u_ext_type;
+  T_CCI_U_TYPE u_type;
+  int data_size;
+  int err_code;
+  T_BROKER_VERSION broker_ver;
+  bool is_oracle_style_number_return = false;
+
+  err_code = get_column_value (req_handle, col_no, &u_ext_type, &col_value_p, &data_size);
+  if (err_code < 0)
+    {
+      return err_code;
+    }
+  if (req_handle->stmt_type == CUBRID_STMT_CALL_SP)
+    {
+      col_no++;			/* the column of the value, as get_column_value() counts it */
+    }
+  if (data_size < 0)
+    {
+      goto null_value;
     }
 
   u_type = get_basic_utype (u_ext_type);

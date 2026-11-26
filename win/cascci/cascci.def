@@ -27,6 +27,7 @@ EXPORTS
 	cci_fetch_size
 	cci_fetch
 	cci_get_data
+	cci_get_data_type
 	cci_schema_info
 	cci_get_cur_oid
 	cci_oid_get

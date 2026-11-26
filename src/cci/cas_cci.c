@@ -2410,6 +2410,42 @@ cci_get_data (int mapped_stmt_id, int col_no, int a_type, void *value, int *indi
   return error;
 }
 
+/*
+ * The type of the value at col_no of the current tuple. A column of a CALL or of an expression of host
+ * variables has no type in the result info (CCI_U_TYPE_NULL), and the CAS sends the type with every value;
+ * this gives that type, and the type of the result info for any other column. CCI_U_TYPE_NULL for a NULL.
+ */
+int
+cci_get_data_type (int mapped_stmt_id, int col_no, T_CCI_U_TYPE * type)
+{
+  T_REQ_HANDLE *req_handle = NULL;
+  T_CON_HANDLE *con_handle = NULL;
+  int error = 0;
+
+#ifdef CCI_FULL_DEBUG
+  CCI_DEBUG_PRINT (print_debug_msg
+		   ("(%d:%d)cci_get_data_type: %d", CON_ID (mapped_stmt_id), REQ_ID (mapped_stmt_id), col_no));
+#endif
+
+  if (type == NULL)
+    {
+      return CCI_ER_INVALID_ARGS;
+    }
+
+  error = hm_get_statement (mapped_stmt_id, &con_handle, &req_handle);
+  if (error != CCI_ER_NO_ERROR)
+    {
+      return error;
+    }
+  reset_error_buffer (&(con_handle->err_buf));
+
+  error = qe_get_data_type (req_handle, col_no, type);
+
+  con_handle->used = false;
+
+  return error;
+}
+
 static int
 cci_schema_info_internal (int mapped_conn_id, T_CCI_SCH_TYPE type, char *arg1, char *arg2, char flag, int shard_id,
 			  T_CCI_ERROR * err_buf)

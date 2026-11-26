@@ -419,6 +419,7 @@ extern int qe_cursor (T_REQ_HANDLE * req_handle, T_CON_HANDLE * con_handle, int 
 		      T_CCI_ERROR * err_buf);
 extern int qe_fetch (T_REQ_HANDLE * req_handle, T_CON_HANDLE * con_handle, char flag, int result_set_index,
 		     T_CCI_ERROR * err_buf);
+extern int qe_get_data_type (T_REQ_HANDLE * req_handle, int col_no, T_CCI_U_TYPE * type);
 extern int qe_get_data (T_CON_HANDLE * con_handle, T_REQ_HANDLE * req_handle, int col_no, int a_type, void *value,
 			int *indicator);
 extern int qe_get_cur_oid (T_REQ_HANDLE * req_handle, char *oid_str_buf);
