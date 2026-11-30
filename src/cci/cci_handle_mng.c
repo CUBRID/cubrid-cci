@@ -1547,12 +1547,15 @@ hm_force_close_connection (T_CON_HANDLE * con_handle)
 
 /*
  * hm_stream_lost () - A request got no reply: the CAS, and a stream it held, may be gone. Forget the stream, and in
- *   auto-commit leave the transaction it held, so the next call reconnects as it does between statements.
+ *   auto-commit leave the transaction it held or an upload began. The connection then reconnects as it does between
+ *   statements, in the failed call itself when that call resends out of a transaction (cci_prepare (), cci_execute ()).
+ *   An upload whose END ends no statement, such as an internal LOB value's, leaves its transaction open after END.
  */
 void
 hm_stream_lost (T_CON_HANDLE * con_handle)
 {
-  if (con_handle->autocommit_mode == CCI_AUTOCOMMIT_TRUE && hm_stream_holds_tran (con_handle))
+  if (con_handle->autocommit_mode == CCI_AUTOCOMMIT_TRUE
+      && (hm_stream_holds_tran (con_handle) || con_handle->stream_began_tran))
     {
       con_handle->con_status = CCI_CON_STATUS_OUT_TRAN;
     }
@@ -1590,12 +1593,13 @@ hm_stream_handle_remove (T_CON_HANDLE * con_handle, long long handle)
     }
 }
 
-/* the transaction ended or the CAS is a new one: it holds no download handle */
+/* the transaction ended or the CAS is a new one: it holds no download handle, and no upload began a transaction */
 void
 hm_stream_handle_clear (T_CON_HANDLE * con_handle)
 {
   con_handle->stream_handle_count = 0;
   con_handle->stream_handle_overflow = false;
+  con_handle->stream_began_tran = false;
 }
 
 /* An open upload (the CAS reports it from PROTOCOL_V13) or a download handle holds the transaction, and the CAS

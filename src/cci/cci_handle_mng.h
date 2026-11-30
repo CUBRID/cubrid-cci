@@ -247,6 +247,8 @@ typedef struct
   long long stream_handles[CON_STREAM_HANDLE_SLOTS];
   int stream_handle_count;
   char stream_handle_overflow;
+  /* an upload the driver opened out of a transaction began the transaction the connection is in (qe_stream_init) */
+  char stream_began_tran;
   T_CCI_SESSION_ID session_id;
   T_CCI_DATASOURCE *datasource;
   CCI_MHT_TABLE *stmt_pool;

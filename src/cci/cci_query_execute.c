@@ -7556,6 +7556,7 @@ qe_stream_init (T_CON_HANDLE * con_handle, int stream_kind, const char *config, 
   int err_code;
   char *result_msg = NULL;
   int result_msg_size = 0;
+  bool was_out_of_tran = (con_handle->con_status == CCI_CON_STATUS_OUT_TRAN);
 
   /* the CAS keeps no auto-commit mode for a driver-opened stream, so the open says it, as the download calls do */
   flags &= CAS_STREAM_FLAG_FINAL;
@@ -7577,6 +7578,12 @@ qe_stream_init (T_CON_HANDLE * con_handle, int stream_kind, const char *config, 
       err_code = qe_stream_take_count (con_handle, err_code, result_msg, result_msg_size, count);
     }
   FREE_MEM (result_msg);
+
+  /* a reply in a transaction after a request sent out of one: the open began it */
+  if (was_out_of_tran && con_handle->con_status == CCI_CON_STATUS_IN_TRAN)
+    {
+      con_handle->stream_began_tran = true;
+    }
 
   return err_code;
 }
