@@ -431,6 +431,19 @@ hm_pool_restore_used_statements (T_CON_HANDLE * connection)
   return CCI_ER_NO_ERROR;
 }
 
+/* a statement of the use list that is closed instead of going back to the pool */
+int
+hm_pool_drop_statement_from_use (T_CON_HANDLE * connection, T_REQ_HANDLE * statement)
+{
+  /* one cci_prepare_and_execute () made is not on the list */
+  if (statement->prev == NULL && connection->pool_use_head != statement)
+    {
+      return CCI_ER_NO_ERROR;
+    }
+
+  return hm_pool_drop_node_from_list (&connection->pool_use_head, &connection->pool_use_tail, statement);
+}
+
 int
 hm_pool_add_statement_to_use (T_CON_HANDLE * connection, int statement_id)
 {
@@ -1436,6 +1449,7 @@ con_handle_content_free (T_CON_HANDLE * con_handle)
   FREE_MEM (con_handle->req_handle_table);
   FREE_MEM (con_handle->deferred_close_handle_list);
   FREE_MEM (con_handle->last_insert_id);
+  FREE_MEM (con_handle->stream_handles);
 
   if (con_handle->stmt_pool != NULL)
     {
@@ -1543,6 +1557,116 @@ hm_force_close_connection (T_CON_HANDLE * con_handle)
   con_handle->sock_fd = INVALID_SOCKET;
   con_handle->con_status = CCI_CON_STATUS_OUT_TRAN;
   con_handle->force_failback = 0;
+}
+
+/*
+ * hm_stream_lost () - A request got no reply: the CAS, and a stream it held, may be gone. Forget the stream, and in
+ *   auto-commit leave the transaction it held or an upload began. The connection then reconnects as it does between
+ *   statements, in the failed call itself when that call resends out of a transaction (cci_prepare (), cci_execute ()).
+ *   An upload whose END ends no statement, such as an internal LOB value's, leaves its transaction open after END.
+ */
+void
+hm_stream_lost (T_CON_HANDLE * con_handle)
+{
+  if (con_handle->autocommit_mode == CCI_AUTOCOMMIT_TRUE
+      && (hm_stream_holds_tran (con_handle) || con_handle->stream_began_tran))
+    {
+      con_handle->con_status = CCI_CON_STATUS_OUT_TRAN;
+    }
+  con_handle->cas_info[CAS_INFO_ADDITIONAL_FLAG] &= ~CAS_INFO_FLAG_MASK_STREAM_OPEN;
+  hm_stream_handle_clear (con_handle);
+}
+
+/*
+ * hm_stream_handle_add () - A download handle the CAS now holds, which keeps the transaction open until its release.
+ *   The array grows up to the handles the CAS lets a transaction hold (CON_STREAM_HANDLE_MAX). When it cannot grow,
+ *   the overflow keeps the transaction held until the transaction ends.
+ */
+void
+hm_stream_handle_add (T_CON_HANDLE * con_handle, long long handle)
+{
+  if (con_handle->stream_handle_count == con_handle->stream_handle_max)
+    {
+      int new_max = (con_handle->stream_handle_max == 0) ? CON_STREAM_HANDLE_SLOTS : con_handle->stream_handle_max * 2;
+      long long *new_handles = NULL;
+
+      if (new_max <= CON_STREAM_HANDLE_MAX)
+	{
+	  new_handles = (long long *) REALLOC (con_handle->stream_handles, sizeof (long long) * new_max);
+	}
+      if (new_handles == NULL)
+	{
+	  con_handle->stream_handle_overflow = true;
+	  return;
+	}
+      con_handle->stream_handles = new_handles;
+      con_handle->stream_handle_max = new_max;
+    }
+
+  con_handle->stream_handles[con_handle->stream_handle_count++] = handle;
+}
+
+/* a handle the CAS released; one not listed, or released already, changes nothing */
+void
+hm_stream_handle_remove (T_CON_HANDLE * con_handle, long long handle)
+{
+  int i;
+
+  for (i = 0; i < con_handle->stream_handle_count; i++)
+    {
+      if (con_handle->stream_handles[i] == handle)
+	{
+	  con_handle->stream_handles[i] = con_handle->stream_handles[--con_handle->stream_handle_count];
+	  return;
+	}
+    }
+}
+
+/* the transaction ended or the CAS is a new one: it holds no download handle, and no upload began a transaction */
+void
+hm_stream_handle_clear (T_CON_HANDLE * con_handle)
+{
+  con_handle->stream_handle_count = 0;
+  con_handle->stream_handle_overflow = false;
+  con_handle->stream_began_tran = false;
+}
+
+/* An open upload (the CAS reports it from PROTOCOL_V13) or a download handle holds the transaction, and the CAS
+ * ends it when they end: CCI sends no COMMIT or ROLLBACK of its own meanwhile. */
+bool
+hm_stream_holds_tran (T_CON_HANDLE * con_handle)
+{
+  if (con_handle->stream_handle_count > 0 || con_handle->stream_handle_overflow)
+    {
+      return true;
+    }
+
+  return hm_stream_upload_open (con_handle);
+}
+
+/*
+ * hm_stream_upload_open () - Whether the last reply reports an open upload, during which the CAS refuses every
+ *   request but the stream's own and a few others, a PREPARE and a statement close among them
+ */
+bool
+hm_stream_upload_open (T_CON_HANDLE * con_handle)
+{
+  return hm_broker_understand_the_protocol (hm_get_broker_version (con_handle), PROTOCOL_V13)
+    && !hm_cas_predates_streams (con_handle)
+    && (con_handle->cas_info[CAS_INFO_ADDITIONAL_FLAG] & CAS_INFO_FLAG_MASK_STREAM_OPEN);
+}
+
+/*
+ * hm_cas_predates_streams () - Whether the last reply came from a CAS without the stream protocol
+ *
+ *   Such a CAS leaves every bit above the three older masks at 1, and develop builds between CBRD-27389 and
+ *   CUBRID/cubrid#8019 report PROTOCOL_V13 all the same. From #8019 on the reserved bits are 0, so a CAS that one
+ *   day defines one of them still reads as knowing the stream protocol.
+ */
+bool
+hm_cas_predates_streams (T_CON_HANDLE * con_handle)
+{
+  return (con_handle->cas_info[CAS_INFO_ADDITIONAL_FLAG] & CAS_INFO_FLAG_MASK_RESERVED) == CAS_INFO_FLAG_MASK_RESERVED;
 }
 
 void
