@@ -1449,6 +1449,7 @@ con_handle_content_free (T_CON_HANDLE * con_handle)
   FREE_MEM (con_handle->req_handle_table);
   FREE_MEM (con_handle->deferred_close_handle_list);
   FREE_MEM (con_handle->last_insert_id);
+  FREE_MEM (con_handle->stream_handles);
 
   if (con_handle->stmt_pool != NULL)
     {
@@ -1576,18 +1577,33 @@ hm_stream_lost (T_CON_HANDLE * con_handle)
   hm_stream_handle_clear (con_handle);
 }
 
-/* a download handle the CAS now holds, which keeps the transaction open until its release */
+/*
+ * hm_stream_handle_add () - A download handle the CAS now holds, which keeps the transaction open until its release.
+ *   The array grows up to the handles the CAS lets a transaction hold (CON_STREAM_HANDLE_MAX). When it cannot grow,
+ *   the overflow keeps the transaction held until the transaction ends.
+ */
 void
 hm_stream_handle_add (T_CON_HANDLE * con_handle, long long handle)
 {
-  if (con_handle->stream_handle_count < CON_STREAM_HANDLE_SLOTS)
+  if (con_handle->stream_handle_count == con_handle->stream_handle_max)
     {
-      con_handle->stream_handles[con_handle->stream_handle_count++] = handle;
+      int new_max = (con_handle->stream_handle_max == 0) ? CON_STREAM_HANDLE_SLOTS : con_handle->stream_handle_max * 2;
+      long long *new_handles = NULL;
+
+      if (new_max <= CON_STREAM_HANDLE_MAX)
+	{
+	  new_handles = (long long *) REALLOC (con_handle->stream_handles, sizeof (long long) * new_max);
+	}
+      if (new_handles == NULL)
+	{
+	  con_handle->stream_handle_overflow = true;
+	  return;
+	}
+      con_handle->stream_handles = new_handles;
+      con_handle->stream_handle_max = new_max;
     }
-  else
-    {
-      con_handle->stream_handle_overflow = true;
-    }
+
+  con_handle->stream_handles[con_handle->stream_handle_count++] = handle;
 }
 
 /* a handle the CAS released; one not listed, or released already, changes nothing */

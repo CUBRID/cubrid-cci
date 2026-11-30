@@ -87,6 +87,7 @@
 #define MAX_CON_HANDLE                  4096
 
 #define CON_STREAM_HANDLE_SLOTS         8
+#define CON_STREAM_HANDLE_MAX           1024	/* the download handles the CAS lets a transaction hold */
 
 /************************************************************************
  * PUBLIC TYPE DEFINITIONS						*
@@ -243,8 +244,10 @@ typedef struct
   char broker_info[BROKER_INFO_SIZE];
   char cas_info[CAS_INFO_SIZE];
   int cas_id;
-  /* the download handles the CAS holds in this transaction; one past the slots sets stream_handle_overflow */
-  long long stream_handles[CON_STREAM_HANDLE_SLOTS];
+  /* the download handles the CAS holds in this transaction, in an array that grows from CON_STREAM_HANDLE_SLOTS;
+   * stream_handle_overflow when it could not grow */
+  long long *stream_handles;
+  int stream_handle_max;
   int stream_handle_count;
   char stream_handle_overflow;
   /* an upload the driver opened out of a transaction began the transaction the connection is in (qe_stream_init) */
