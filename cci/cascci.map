@@ -6,6 +6,10 @@
  * libstdc++ and OpenSSL, the utility functions, and the vtables and other data of template
  * instances, which -Bsymbolic-functions would leave to the engine's copies.
  *
+ * The calls of cci_stream.h, a header that is not installed, go out with the other cci_* functions:
+ * the engine's COPY shell test declares them itself to check what the engine refuses. cascci.def
+ * leaves them out.
+ *
  * The extern "C++" block keeps the cci_* functions that are compiled with C++ linkage.
  */
 {

@@ -33,7 +33,8 @@
  *
  * The uploads a driver opens itself and the downloads: only the LOB code reaches them, and an application reads and
  * writes BLOB and CLOB values through the LOB calls of cas_cci.h. The calls an application uses for
- * COPY ... FROM STDIN are in cas_cci.h. Not installed.
+ * COPY ... FROM STDIN are in cas_cci.h. Not installed. libcascci.so exports these calls with the other cci_* ones
+ * (cascci.map), since the engine's COPY shell test declares them itself; cascci.def leaves them out.
  */
 
 #ifndef _CCI_STREAM_H_
