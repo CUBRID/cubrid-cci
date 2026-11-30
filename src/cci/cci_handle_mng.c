@@ -431,6 +431,19 @@ hm_pool_restore_used_statements (T_CON_HANDLE * connection)
   return CCI_ER_NO_ERROR;
 }
 
+/* a statement of the use list that is closed instead of going back to the pool */
+int
+hm_pool_drop_statement_from_use (T_CON_HANDLE * connection, T_REQ_HANDLE * statement)
+{
+  /* one cci_prepare_and_execute () made is not on the list */
+  if (statement->prev == NULL && connection->pool_use_head != statement)
+    {
+      return CCI_ER_NO_ERROR;
+    }
+
+  return hm_pool_drop_node_from_list (&connection->pool_use_head, &connection->pool_use_tail, statement);
+}
+
 int
 hm_pool_add_statement_to_use (T_CON_HANDLE * connection, int statement_id)
 {

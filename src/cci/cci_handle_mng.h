@@ -367,6 +367,7 @@ extern void hm_create_health_check_th (char useSSL);
 
 extern int hm_pool_restore_used_statements (T_CON_HANDLE * connection);
 extern int hm_pool_add_statement_to_use (T_CON_HANDLE * connection, int statement_id);
+extern int hm_pool_drop_statement_from_use (T_CON_HANDLE * connection, T_REQ_HANDLE * statement);
 
 extern bool hm_is_empty_session (T_CCI_SESSION_ID * id);
 extern void hm_make_empty_session (T_CCI_SESSION_ID * id);

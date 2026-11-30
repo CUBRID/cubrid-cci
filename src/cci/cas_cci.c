@@ -2259,7 +2259,14 @@ cci_close_req_handle (int mapped_stmt_id)
 
   API_SLOG (con_handle);
 
-  if (DOES_CONNECTION_HAVE_STMT_POOL (con_handle) && req_handle->sql_text != NULL)
+  /* with an upload open the CAS refuses the cursor close a holdable pooled statement sends, so the statement is closed
+   * instead: its server handle, and the cursor with it, goes with the first PREPARE after the upload */
+  if (DOES_CONNECTION_HAVE_STMT_POOL (con_handle) && req_handle->sql_text != NULL
+      && hm_get_con_handle_holdable (con_handle) && hm_stream_upload_open (con_handle))
+    {
+      hm_pool_drop_statement_from_use (con_handle, req_handle);
+    }
+  else if (DOES_CONNECTION_HAVE_STMT_POOL (con_handle) && req_handle->sql_text != NULL)
     {
       qe_close_query_result (req_handle, con_handle);
 
