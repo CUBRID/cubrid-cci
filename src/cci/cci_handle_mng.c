@@ -1455,6 +1455,7 @@ con_handle_content_free (T_CON_HANDLE * con_handle)
 
       con_handle->lob_readers = reader->next;
       FREE_MEM (reader->chunk);
+      FREE_MEM (reader->locator);
       FREE_MEM (reader);
     }
 
