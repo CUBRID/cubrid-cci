@@ -6825,7 +6825,6 @@ stream_resend_open (T_CON_HANDLE * con_handle, int *error, bool * resent)
     {
       /* the reconnect takes at most login_timeout, as cci_connect () does */
       SET_START_TIME_FOR_LOGIN (con_handle);
-      /* Finally, reset_connect will return ER_TIMEOUT */
       *error = reset_connect (con_handle, NULL, &(con_handle->err_buf));
       RESET_START_TIME (con_handle);
       if (*error != CCI_ER_NO_ERROR)
