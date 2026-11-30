@@ -7703,6 +7703,7 @@ qe_stream_read_open (T_CON_HANDLE * con_handle, int stream_kind, const char *con
   char *result_msg = NULL;
   int result_msg_size = 0;
   INT64 value = 0;
+  bool was_out_of_tran = (con_handle->con_status == CCI_CON_STATUS_OUT_TRAN);
 
   *handle = 0;
   *nread = 0;
@@ -7717,6 +7718,12 @@ qe_stream_read_open (T_CON_HANDLE * con_handle, int stream_kind, const char *con
   ADD_ARG_BYTES (&net_buf, &flags, 1);
 
   err_code = qe_stream_request (con_handle, &net_buf, &result_msg, &result_msg_size, err_buf);
+  /* the header set IN_TRAN before the body was lost: the transaction this open began went with the CAS */
+  if (err_code < 0 && was_out_of_tran && IS_INVALID_SOCKET (con_handle->sock_fd)
+      && con_handle->autocommit_mode == CCI_AUTOCOMMIT_TRUE)
+    {
+      con_handle->con_status = CCI_CON_STATUS_OUT_TRAN;
+    }
   if (err_code >= 0)
     {
       err_code = qe_stream_take_bigint (con_handle, result_msg, result_msg_size, &value);
