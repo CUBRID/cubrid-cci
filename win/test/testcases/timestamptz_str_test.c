@@ -181,8 +181,7 @@ check_str (const char *column, const char *actual, const char *expected)
   else
     {
       failed_checks++;
-      printf ("  %d) %-12s FAIL [%s], expected [%s]\n", check_no, column, actual == NULL ? "(null)" : actual,
-	      expected);
+      printf ("  %d) %-12s FAIL [%s], expected [%s]\n", check_no, column, actual == NULL ? "(null)" : actual, expected);
     }
 }
 
