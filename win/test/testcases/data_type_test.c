@@ -23,6 +23,8 @@
  *
  * Checks:
  *   - a column with a type in the result info         -> that type (DOUBLE), NULL for a NULL value
+ *   - DATETIMELTZ, JSON and collection columns          -> the basic CCI_U_TYPE_* (32, 34, SET, MULTISET,
+ *                                                         SEQUENCE), not the encoding of the result info
  *   - CALL f() as a statement, f returning FLOAT       -> result info NULL, value FLOAT
  *   - ? = CALL of a function returning FLOAT, DATETIME -> FLOAT, DATETIME
  *   - column 0 and 3, a NULL type pointer               -> CCI_ER_COLUMN_INDEX, CCI_ER_INVALID_ARGS
@@ -294,11 +296,27 @@ main (int argc, char *argv[])
       cci_close_req_handle (req);
     }
 
+  /*
+   * types above 31 and collections: the result info encodes them with bit 7 and the collection bits
+   * (DATETIMELTZ is 128 there), while cci_get_data_type() gives the CCI_U_TYPE_* value, as cci_get_data() reads it
+   */
+  req = open_row (con, "SELECT CAST(DATETIME'2004-12-12 01:01:01.000' AS DATETIMELTZ), CAST('{\"a\":1}' AS JSON), "
+		  "CAST({1, 2} AS SET OF INT), CAST({1, 2} AS MULTISET OF INT), CAST({1, 2} AS SEQUENCE OF INT) FROM db_root",
+		  0, 0, NULL, 0, &err);
+  if (req >= 0)
+    {
+      check_type (req, 1, "column 1, DATETIMELTZ", CCI_U_TYPE_DATETIMELTZ);
+      check_type (req, 2, "column 2, JSON", CCI_U_TYPE_JSON);
+      check_type (req, 3, "column 3, SET OF INT", CCI_U_TYPE_SET);
+      check_type (req, 4, "column 4, MULTISET OF INT", CCI_U_TYPE_MULTISET);
+      check_type (req, 5, "column 5, SEQUENCE OF INT", CCI_U_TYPE_SEQUENCE);
+      cci_close_req_handle (req);
+    }
+
   /* the return value of a CALL */
   fprintf (stderr, "WARNING: the functions %s and %s will be dropped and created again.\n", TEST_FUNC_FLOAT,
 	   TEST_FUNC_DATETIME);
-  res = exec_sql (con, "CREATE OR REPLACE FUNCTION " TEST_FUNC_FLOAT "() RETURN FLOAT AS BEGIN RETURN 11; END;",
-		  &err);
+  res = exec_sql (con, "CREATE OR REPLACE FUNCTION " TEST_FUNC_FLOAT "() RETURN FLOAT AS BEGIN RETURN 11; END;", &err);
   if (res >= 0)
     {
       res = exec_sql (con, "CREATE OR REPLACE FUNCTION " TEST_FUNC_DATETIME "() RETURN DATETIME AS BEGIN "

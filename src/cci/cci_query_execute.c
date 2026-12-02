@@ -1711,8 +1711,7 @@ qe_fetch (T_REQ_HANDLE * req_handle, T_CON_HANDLE * con_handle, char flag, int r
  * column of a CALL), the 1 or 2 bytes of type in front of the value. *data_size is -1 for a NULL.
  */
 static int
-get_column_value (T_REQ_HANDLE * req_handle, int col_no, T_CCI_U_EXT_TYPE * u_ext_type, char **value_p,
-		  int *data_size)
+get_column_value (T_REQ_HANDLE * req_handle, int col_no, T_CCI_U_EXT_TYPE * u_ext_type, char **value_p, int *data_size)
 {
   char *col_value_p;
   int num_cols;
@@ -1816,6 +1815,9 @@ get_column_value (T_REQ_HANDLE * req_handle, int col_no, T_CCI_U_EXT_TYPE * u_ex
  * The type of the value at col_no of the current tuple (see get_column_value), CCI_U_TYPE_NULL for a NULL.
  * For a column of a CALL or of an expression of host variables, the result info holds no type, and this is
  * the only way to learn the type of a value, as the JDBC driver learns it to build its object.
+ * The type is a basic one, as qe_get_data() reads it: CCI_U_TYPE_DATETIMELTZ, not the 2-byte encoding of
+ * get_ext_utype_from_net_bytes(), and CCI_U_TYPE_SET, CCI_U_TYPE_MULTISET or CCI_U_TYPE_SEQUENCE for a
+ * collection.
  */
 int
 qe_get_data_type (T_REQ_HANDLE * req_handle, int col_no, T_CCI_U_TYPE * type)
@@ -1833,7 +1835,7 @@ qe_get_data_type (T_REQ_HANDLE * req_handle, int col_no, T_CCI_U_TYPE * type)
     }
   if (data_size >= 0)
     {
-      *type = (T_CCI_U_TYPE) u_ext_type;
+      *type = get_basic_utype (u_ext_type);
     }
   return CCI_ER_NO_ERROR;
 }

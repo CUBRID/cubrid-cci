@@ -2431,6 +2431,9 @@ cci_get_data (int mapped_stmt_id, int col_no, int a_type, void *value, int *indi
  * The type of the value at col_no of the current tuple. A column of a CALL or of an expression of host
  * variables has no type in the result info (CCI_U_TYPE_NULL), and the CAS sends the type with every value;
  * this gives that type, and the type of the result info for any other column. CCI_U_TYPE_NULL for a NULL.
+ * The type is a T_CCI_U_TYPE to compare with CCI_U_TYPE_* as it is (CCI_U_TYPE_DATETIMELTZ, CCI_U_TYPE_JSON),
+ * not the encoding of CCI_GET_RESULT_INFO_TYPE(); a collection is CCI_U_TYPE_SET, CCI_U_TYPE_MULTISET or
+ * CCI_U_TYPE_SEQUENCE.
  */
 int
 cci_get_data_type (int mapped_stmt_id, int col_no, T_CCI_U_TYPE * type)
