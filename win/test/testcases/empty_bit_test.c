@@ -25,6 +25,8 @@
  *   - B'1010'                 -> indicator 2, "A0" / size 1
  *   - CAST('' AS BIT VARYING) -> indicator 0, ""
  *   - B'' as an element of a collection -> cci_set_get indicator 0, ""
+ *   - a set made by cci_set_make of B'', NULL and B'1010', with no server
+ *                             -> cci_set_get gives them back: "", NULL, "A0"
  *
  *   win\build.bat test                          (Windows)
  *   win/test/run_test.sh -n empty_bit_test      (Linux)
@@ -334,6 +336,53 @@ check_set_element (int con, const char *sql)
   cci_close_req_handle (req);
 }
 
+/*
+ * A set made by cci_set_make() keeps a NULL element as size 0, the way it sends it to the CAS, so a NULL
+ * and B'' have to be told apart there too when cci_set_get() reads them back.
+ */
+static void
+check_made_set (void)
+{
+  static const char *const strs[] = { "", NULL, "A0" };
+  unsigned char a0 = 0xa0;
+  T_CCI_BIT bits[3];
+  int inds[3] = { 0, 1, 0 };
+  T_CCI_SET set = NULL;
+  int i, res;
+
+  printf ("\n  cci_set_make (VARBIT): B'', NULL, B'1010'\n");
+  memset (bits, 0, sizeof (bits));
+  bits[0].size = 0;
+  bits[0].buf = (char *) "";
+  bits[2].size = 1;
+  bits[2].buf = (char *) &a0;
+
+  res = cci_set_make (&set, CCI_U_TYPE_VARBIT, 3, bits, inds);
+  if (res < 0)
+    {
+      report_error ("cci_set_make", res, NULL);
+      return;
+    }
+
+  for (i = 0; i < 3; i++)
+    {
+      char what[64];
+      char *str = NULL;
+      int ind = 0;
+
+      res = cci_set_get (set, i + 1, CCI_A_TYPE_STR, &str, &ind);
+      if (res < 0)
+	{
+	  report_error ("cci_set_get", res, NULL);
+	  continue;
+	}
+      sprintf (what, "made element %d as CCI_A_TYPE_STR", i + 1);
+      check_value (what, ind, str, strs[i]);
+    }
+
+  cci_set_free (set);
+}
+
 int
 main (int argc, char *argv[])
 {
@@ -388,6 +437,7 @@ main (int argc, char *argv[])
   check_query (con, "SELECT vb FROM " TEST_TABLE " ORDER BY id", 3, table_strs, table_sizes);
   check_query (con, "SELECT CAST('' AS BIT VARYING(80)) FROM db_root", 1, cast_strs, cast_sizes);
   check_set_element (con, "SELECT SEQUENCE{vb} FROM " TEST_TABLE " WHERE id = 1");
+  check_made_set ();
 
 drop:
   exec_sql (con, "DROP TABLE IF EXISTS " TEST_TABLE, &err);

@@ -86,6 +86,13 @@
  * PRIVATE VARIABLES							*
  ************************************************************************/
 
+/*
+ * The element of a NULL in a set made by t_set_make(): a size of -1, as the CAS sends a NULL. The set sends a NULL
+ * to the CAS with a size of 0 (data_buf), which t_set_get() reads as an empty BIT or BIT VARYING, so set->element
+ * of a NULL points here instead of into data_buf.
+ */
+static char null_element[NET_SIZE_INT] = { (char) 0xff, (char) 0xff, (char) 0xff, (char) 0xff };
+
 /************************************************************************
  * IMPLEMENTATION OF INTERFACE FUNCTIONS 				*
  ************************************************************************/
@@ -348,7 +355,14 @@ t_set_make (T_SET * set, char ele_type, int size, void *value, int *indicator)
   set->data_size = net_buf.data_size;
   for (i = 0; i < size; i++)
     {
-      set->element[i] = (char *) (set->data_buf) + ele_index[i];
+      if (indicator[i])
+	{
+	  set->element[i] = null_element;
+	}
+      else
+	{
+	  set->element[i] = (char *) (set->data_buf) + ele_index[i];
+	}
     }
   set->num_element = size;
   set->type = ele_type;
