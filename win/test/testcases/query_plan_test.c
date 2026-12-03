@@ -25,6 +25,12 @@
  *   - SELECT n, executed without CCI_EXEC_QUERY_INFO                     -> a plan, from the text
  *   - SELECT n, executed with CCI_EXEC_QUERY_INFO                        -> a plan, from the text
  *   - SELECT n, executed with CCI_EXEC_QUERY_ALL | CCI_EXEC_QUERY_INFO   -> a plan, from the text
+ *   - SELECT ? + n, executed with CCI_EXEC_ONLY_QUERY_PLAN               -> a plan
+ *   - SELECT ? + n, one handle executed without, then with CCI_EXEC_QUERY_INFO, the value 4321
+ *                                                                         -> a plan that holds 4321
+ *   - the same handle executed again with CCI_EXEC_QUERY_INFO, the value 8765
+ *                                                                         -> a plan that holds 8765, not 4321
+ *   A plan shows the value as the server prints it: "cast(4321 as bigint)".
  *
  *   win/test/run_test.sh -n query_plan_test     (Linux)
  *
@@ -166,13 +172,58 @@ report_error (const char *what, int code, T_CCI_ERROR * err)
   printf ("\n");
 }
 
-/* Prepares sql, binds the INT values, executes it with flag and gives the plan the CCI returns. */
+/* Binds the INT values and executes req with flag. Returns what cci_execute() returned. */
+static int
+bind_and_execute (int req, int n_ints, const int *ints, char flag)
+{
+  T_CCI_ERROR err;
+  int res, i;
+
+  memset (&err, 0, sizeof (err));
+  for (i = 0; i < n_ints; i++)
+    {
+      cci_bind_param (req, i + 1, CCI_A_TYPE_INT, (void *) &ints[i], CCI_U_TYPE_INT, 0);
+    }
+  res = cci_execute (req, flag, 0, &err);
+  if (res < 0)
+    {
+      report_error ("execute", res, &err);
+    }
+  return res;
+}
+
+/* Checks that the CCI gives a plan ("Query plan:") for req, one that holds the text holds and not the text
+ * holds_not, when they are not NULL. */
+static void
+check_plan_of (int req, const char *what, const char *holds, const char *holds_not)
+{
+  char *plan = NULL;
+  int res, ok;
+
+  res = cci_get_query_plan (req, &plan);
+  if (res < 0)
+    {
+      report_error ("cci_get_query_plan", res, NULL);
+      return;
+    }
+
+  check_no++;
+  ok = (plan != NULL && strstr (plan, "Query plan:") != NULL && (holds == NULL || strstr (plan, holds) != NULL)
+	&& (holds_not == NULL || strstr (plan, holds_not) == NULL));
+  printf ("  %d) %-44s %s %d bytes\n", check_no, what, ok ? "OK  " : "FAIL", plan == NULL ? -1 : (int) strlen (plan));
+  if (!ok)
+    {
+      failed_checks++;
+    }
+  cci_query_info_free (plan);
+}
+
+/* Prepares sql, binds the INT values, executes it with flag and checks the plan the CCI returns. */
 static void
 check_plan (int con, const char *sql, int n_ints, const int *ints, char flag, const char *what)
 {
   T_CCI_ERROR err;
-  char *plan = NULL;
-  int req, res, i, ok;
+  int req;
 
   memset (&err, 0, sizeof (err));
   printf ("\n  %s\n", sql);
@@ -182,34 +233,10 @@ check_plan (int con, const char *sql, int n_ints, const int *ints, char flag, co
       report_error ("prepare", req, &err);
       return;
     }
-  for (i = 0; i < n_ints; i++)
+  if (bind_and_execute (req, n_ints, ints, flag) >= 0)
     {
-      int v = ints[i];
-      cci_bind_param (req, i + 1, CCI_A_TYPE_INT, &v, CCI_U_TYPE_INT, CCI_BIND_PTR);
+      check_plan_of (req, what, NULL, NULL);
     }
-  res = cci_execute (req, flag, 0, &err);
-  if (res < 0)
-    {
-      report_error ("execute", res, &err);
-      cci_close_req_handle (req);
-      return;
-    }
-  res = cci_get_query_plan (req, &plan);
-  if (res < 0)
-    {
-      report_error ("cci_get_query_plan", res, &err);
-      cci_close_req_handle (req);
-      return;
-    }
-
-  check_no++;
-  ok = (plan != NULL && strstr (plan, "Query plan:") != NULL);
-  printf ("  %d) %-44s %s %d bytes\n", check_no, what, ok ? "OK  " : "FAIL", plan == NULL ? -1 : (int) strlen (plan));
-  if (!ok)
-    {
-      failed_checks++;
-    }
-  cci_query_info_free (plan);
   cci_close_req_handle (req);
 }
 
@@ -217,11 +244,13 @@ int
 main (int argc, char *argv[])
 {
   static const int one[] = { 1 };
+  static const int first[] = { 4321 };
+  static const int second[] = { 8765 };
   const char *config_path = "cci_test.conf";
   T_CCI_ERROR err;
   char sql[256];
   long n = (long) time (NULL) * 100000L + (long) getpid () % 100000L;
-  int con;
+  int con, req;
 
   if (argc > 1)
     {
@@ -260,6 +289,31 @@ main (int argc, char *argv[])
 
   snprintf (sql, sizeof (sql), "SELECT %ld FROM db_root", n + 3);
   check_plan (con, sql, 0, NULL, CCI_EXEC_QUERY_ALL | CCI_EXEC_QUERY_INFO, "no host variable, QUERY_ALL|QUERY_INFO");
+
+  /* CCI_EXEC_ONLY_QUERY_PLAN keeps the plan in the handle too: cci_execute() adds CCI_EXEC_QUERY_INFO to it */
+  snprintf (sql, sizeof (sql), "SELECT ? + %ld FROM db_root", n + 4);
+  check_plan (con, sql, 1, one, CCI_EXEC_ONLY_QUERY_PLAN, "host variable, CCI_EXEC_ONLY_QUERY_PLAN");
+
+  /* a handle executed more than once: the plan of its last execution, with the value bound for it */
+  snprintf (sql, sizeof (sql), "SELECT ? + %ld FROM db_root", n + 5);
+  printf ("\n  %s\n", sql);
+  req = cci_prepare (con, sql, 0, &err);
+  if (req < 0)
+    {
+      report_error ("prepare", req, &err);
+    }
+  else
+    {
+      if (bind_and_execute (req, 1, first, 0) >= 0 && bind_and_execute (req, 1, first, CCI_EXEC_QUERY_INFO) >= 0)
+	{
+	  check_plan_of (req, "executed without, then with QUERY_INFO", "(4321", NULL);
+	}
+      if (bind_and_execute (req, 1, second, CCI_EXEC_QUERY_INFO) >= 0)
+	{
+	  check_plan_of (req, "executed again with another value", "(8765", "(4321");
+	}
+      cci_close_req_handle (req);
+    }
 
   cci_disconnect (con, &err);
 

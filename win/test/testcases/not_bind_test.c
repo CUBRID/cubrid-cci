@@ -31,6 +31,10 @@
  *     unbound: SELECT ?                                                        -> -20011
  *   - the same after a value bound with CCI_BIND_PTR: the earlier value does not go either -> -20011
  *   - the same handle after binding a value that converts                     -> success, the value
+ *   - the same after that value, bound by copy, not CCI_BIND_PTR                -> -20011
+ *   - a string that is no date ('2020-13-45x' as DATE, -20008)                  -> -20011
+ *   - SELECT ?, ? with the first bound and the bind of the second failed        -> -20011
+ *   - the same handle after binding NULL to the second                          -> success, 5 and NULL
  *
  *   win\build.bat test                          (Windows)
  *   win/test/run_test.sh -n not_bind_test       (Linux)
@@ -396,6 +400,66 @@ main (int argc, char *argv[])
 	}
       snprintf (detail, sizeof (detail), "got %d [%s], value %s", res, err.err_msg, str != NULL ? str : "(null)");
       check ("the same handle bound again with '66'", res >= 0 && str != NULL && strcmp (str, "66") == 0, detail);
+
+      /* 9. a failed bind after a value bound by copy: the earlier value does not go either */
+      cci_bind_param (req, 1, CCI_A_TYPE_STR, (void *) "x7", CCI_U_TYPE_BIGINT, 0);
+      memset (&err, 0, sizeof (err));
+      res = cci_execute (req, 0, 0, &err);
+      expect_not_bind ("a failed bind after a value bound by copy", res, &err);
+
+      /* 10. another conversion: a string that is no date, as DATE */
+      res = cci_bind_param (req, 1, CCI_A_TYPE_STR, (void *) "2020-13-45x", CCI_U_TYPE_DATE, 0);
+      memset (&err, 0, sizeof (err));
+      if (res == CCI_ER_TYPE_CONVERSION)
+	{
+	  res = cci_execute (req, 0, 0, &err);
+	  expect_not_bind ("SELECT ? after a DATE bind that failed", res, &err);
+	}
+      else
+	{
+	  snprintf (detail, sizeof (detail), "bind gave %d", res);
+	  check ("bind '2020-13-45x' as DATE fails", 0, detail);
+	}
+      cci_close_req_handle (req);
+    }
+
+  /* 11. a failed bind among parameters that are bound, then 12. NULL bound in its place */
+  memset (&err, 0, sizeof (err));
+  req = cci_prepare (con, (char *) "SELECT ?, ? FROM db_root", 0, &err);
+  if (req < 0)
+    {
+      report_error ("prepare", req, &err);
+    }
+  else
+    {
+      int ind2 = 0;
+
+      v1 = 5;
+      cci_bind_param (req, 1, CCI_A_TYPE_INT, (void *) &v1, CCI_U_TYPE_INT, 0);
+      cci_bind_param (req, 2, CCI_A_TYPE_STR, (void *) "abc", CCI_U_TYPE_INT, 0);
+      memset (&err, 0, sizeof (err));
+      res = cci_execute (req, 0, 0, &err);
+      expect_not_bind ("SELECT ?, ? with the bind of the second failed", res, &err);
+
+      v1 = 0;
+      cci_bind_param (req, 2, CCI_A_TYPE_STR, NULL, CCI_U_TYPE_NULL, 0);
+      memset (&err, 0, sizeof (err));
+      res = cci_execute (req, 0, 0, &err);
+      if (res >= 0)
+	{
+	  res = cci_cursor (req, 1, CCI_CURSOR_FIRST, &err);
+	}
+      if (res >= 0)
+	{
+	  res = cci_fetch (req, &err);
+	}
+      if (res >= 0)
+	{
+	  cci_get_data (req, 1, CCI_A_TYPE_INT, &v1, &ind);
+	  res = cci_get_data (req, 2, CCI_A_TYPE_INT, &v2, &ind2);
+	}
+      snprintf (detail, sizeof (detail), "got %d [%s], values %d, indicator %d", res, err.err_msg, v1, ind2);
+      check ("the same handle after binding NULL to the second", res >= 0 && v1 == 5 && ind2 == -1, detail);
       cci_close_req_handle (req);
     }
 
