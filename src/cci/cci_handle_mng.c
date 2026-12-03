@@ -988,6 +988,12 @@ req_handle_content_free_for_pool (T_REQ_HANDLE * req_handle)
 {
   req_close_query_result (req_handle);
   qe_bind_value_free (req_handle);
+
+  /* the values are gone, so a handle taken from the pool has to be bound again, like a new one */
+  if (req_handle->bind_mode != NULL && req_handle->num_bind > 0)
+    {
+      memset (req_handle->bind_mode, CCI_PARAM_MODE_UNKNOWN, req_handle->num_bind);
+    }
 }
 
 int
