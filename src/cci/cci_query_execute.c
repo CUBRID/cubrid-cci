@@ -4291,12 +4291,13 @@ qe_get_query_info (T_REQ_HANDLE * req_handle, T_CON_HANDLE * con_handle, char lo
   ADD_ARG_BYTES (&net_buf, &log_type, 1);
 
   /*
-   * A statement executed with CCI_EXEC_QUERY_INFO gets the plan of that execution: the CAS compiled it
-   * again at execution, with its host variables, and kept the plan in its server handle. Send the
-   * handle alone, as the JDBC driver does (UStatement.getQueryplan). With the text, the CAS compiles
-   * the statement once more in a new handle, without its host variables, and gives no plan for it.
+   * For a statement with host variables executed with CCI_EXEC_QUERY_INFO and without CCI_EXEC_QUERY_ALL,
+   * send the server handle alone, to get the plan of that execution, as the JDBC driver does
+   * (UStatement.getQueryplan). For any other statement, send the text with the handle, as before.
    */
-  if (req_handle->sql_text && !(req_handle->execute_flag & CCI_EXEC_QUERY_INFO))
+  if (req_handle->sql_text
+      && !(req_handle->num_bind > 0 && (req_handle->execute_flag & CCI_EXEC_QUERY_INFO)
+	   && !(req_handle->execute_flag & CCI_EXEC_QUERY_ALL)))
     {
       int sql_stmt_size;
 

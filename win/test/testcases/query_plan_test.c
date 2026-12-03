@@ -15,15 +15,16 @@
  */
 
 /*
- * APIS-1143: the plan of a statement with host variables. Executed with CCI_EXEC_QUERY_INFO, a
- * prepared statement is compiled again by the CAS with its host variables, and the CAS keeps the
- * plan in the server handle. cci_get_query_plan() sent the text of the statement with the handle,
- * so the CAS compiled the text once more, in a new handle and without the host variables, and gave
- * an empty plan. It now sends the handle alone after such an execution, as the JDBC driver does.
+ * APIS-1143: cci_get_query_plan() for a statement with host variables executed with
+ * CCI_EXEC_QUERY_INFO and without CCI_EXEC_QUERY_ALL sends the server handle alone, to get the plan
+ * of that execution, as the JDBC driver does. For any other statement it sends the text with the
+ * handle, as before.
  *
  * Checks (each statement holds a number of this run, so that no plan comes from the plan cache):
- *   - SELECT ? + n, executed with CCI_EXEC_QUERY_INFO -> a plan ("Query plan:")
- *   - SELECT n, executed without it                  -> a plan, from the text, as before
+ *   - SELECT ? + n, executed with CCI_EXEC_QUERY_INFO                    -> a plan ("Query plan:")
+ *   - SELECT n, executed without CCI_EXEC_QUERY_INFO                     -> a plan, from the text
+ *   - SELECT n, executed with CCI_EXEC_QUERY_INFO                        -> a plan, from the text
+ *   - SELECT n, executed with CCI_EXEC_QUERY_ALL | CCI_EXEC_QUERY_INFO   -> a plan, from the text
  *
  *   win/test/run_test.sh -n query_plan_test     (Linux)
  *
@@ -252,6 +253,13 @@ main (int argc, char *argv[])
 
   snprintf (sql, sizeof (sql), "SELECT %ld FROM db_root", n + 1);
   check_plan (con, sql, 0, NULL, 0, "no host variable, no CCI_EXEC_QUERY_INFO");
+
+  /* the handle keeps no plan for these two: the text has to go, as before */
+  snprintf (sql, sizeof (sql), "SELECT %ld FROM db_root", n + 2);
+  check_plan (con, sql, 0, NULL, CCI_EXEC_QUERY_INFO, "no host variable, CCI_EXEC_QUERY_INFO");
+
+  snprintf (sql, sizeof (sql), "SELECT %ld FROM db_root", n + 3);
+  check_plan (con, sql, 0, NULL, CCI_EXEC_QUERY_ALL | CCI_EXEC_QUERY_INFO, "no host variable, QUERY_ALL|QUERY_INFO");
 
   cci_disconnect (con, &err);
 
