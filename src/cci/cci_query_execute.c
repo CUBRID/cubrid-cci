@@ -555,6 +555,12 @@ qe_bind_param (T_REQ_HANDLE * req_handle, int index, T_CCI_A_TYPE a_type, void *
     }
 
   err_code = bind_value_conversion (a_type, u_type, flag, value, length, &(req_handle->bind_value[index]));
+  if (err_code < 0)
+    {
+      /* A value that could not be converted is not bound: cci_execute() refuses the statement until the
+       * parameter is bound again, instead of sending a NULL, or the value of an earlier CCI_BIND_PTR bind. */
+      req_handle->bind_mode[index] = CCI_PARAM_MODE_UNKNOWN;
+    }
 
   return err_code;
 }
@@ -582,7 +588,7 @@ qe_execute (T_REQ_HANDLE * req_handle, T_CON_HANDLE * con_handle, char flag, int
   T_BROKER_VERSION broker_ver;
 
   /* Every parameter has to be bound, or registered as OUT, before the statement goes to the server, as in JDBC.
-   * A parameter left unbound used to go as NULL. */
+   * A parameter left unbound, or whose value cci_bind_param() could not convert, used to go as NULL. */
   for (i = 0; i < req_handle->num_bind; i++)
     {
       if (req_handle->bind_mode[i] == CCI_PARAM_MODE_UNKNOWN)

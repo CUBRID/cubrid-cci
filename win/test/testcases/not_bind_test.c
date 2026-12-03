@@ -27,6 +27,10 @@
  *   - the same handle after binding both          -> success, values come back
  *   - CREATE PROCEDURE with '?' in its body        -> -20011
  *   - CALL p(?) with the parameter registered OUT -> success
+ *   - a value cci_bind_param() could not convert ('abc' as BIGINT, -20008) leaves the parameter
+ *     unbound: SELECT ?                                                        -> -20011
+ *   - the same after a value bound with CCI_BIND_PTR: the earlier value does not go either -> -20011
+ *   - the same handle after binding a value that converts                     -> success, the value
  *
  *   win\build.bat test                          (Windows)
  *   win/test/run_test.sh -n not_bind_test       (Linux)
@@ -346,6 +350,53 @@ main (int argc, char *argv[])
 	  cci_close_req_handle (req);
 	}
       exec_sql (con, "DROP PROCEDURE " TEST_TABLE "_out", &err);
+    }
+
+  /* 6. a value that could not be converted is not bound */
+  memset (&err, 0, sizeof (err));
+  req = cci_prepare (con, (char *) "SELECT ? FROM db_root", 0, &err);
+  if (req < 0)
+    {
+      report_error ("prepare", req, &err);
+    }
+  else
+    {
+      static char kept[] = "7";
+      char *str = NULL;
+
+      res = cci_bind_param (req, 1, CCI_A_TYPE_STR, (void *) "abc", CCI_U_TYPE_BIGINT, 0);
+      snprintf (detail, sizeof (detail), "bind gave %d", res);
+      check ("bind 'abc' as BIGINT fails", res == CCI_ER_TYPE_CONVERSION, detail);
+      memset (&err, 0, sizeof (err));
+      res = cci_execute (req, 0, 0, &err);
+      expect_not_bind ("SELECT ? after a bind that failed", res, &err);
+
+      /* 7. an earlier CCI_BIND_PTR value is not kept for the bind that failed */
+      cci_bind_param (req, 1, CCI_A_TYPE_STR, kept, CCI_U_TYPE_STRING, CCI_BIND_PTR);
+      cci_bind_param (req, 1, CCI_A_TYPE_STR, (void *) "x7", CCI_U_TYPE_BIGINT, 0);
+      memset (&err, 0, sizeof (err));
+      res = cci_execute (req, 0, 0, &err);
+      expect_not_bind ("a failed bind after a CCI_BIND_PTR value", res, &err);
+
+      /* 8. bound again with a value that converts */
+      cci_bind_param (req, 1, CCI_A_TYPE_STR, (void *) "66", CCI_U_TYPE_BIGINT, 0);
+      memset (&err, 0, sizeof (err));
+      res = cci_execute (req, 0, 0, &err);
+      if (res >= 0)
+	{
+	  res = cci_cursor (req, 1, CCI_CURSOR_FIRST, &err);
+	}
+      if (res >= 0)
+	{
+	  res = cci_fetch (req, &err);
+	}
+      if (res >= 0)
+	{
+	  res = cci_get_data (req, 1, CCI_A_TYPE_STR, &str, &ind);
+	}
+      snprintf (detail, sizeof (detail), "got %d [%s], value %s", res, err.err_msg, str != NULL ? str : "(null)");
+      check ("the same handle bound again with '66'", res >= 0 && str != NULL && strcmp (str, "66") == 0, detail);
+      cci_close_req_handle (req);
     }
 
   cci_disconnect (con, &err);
