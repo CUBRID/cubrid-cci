@@ -166,6 +166,9 @@
 #define CCI_EXEC_THREAD			0x10
 #define CCI_EXEC_NOT_USED		0x20	/* not currently used */
 #define CCI_EXEC_RETURN_GENERATED_KEYS	0x40
+/* the caller sends the data the statement takes (COPY ... FROM STDIN) with the cci_stream_* calls; the CAS gives up a
+ * stream a statement opens without it */
+#define CCI_EXEC_STREAM			((char) 0x80)
 
 #define CCI_FETCH_SENSITIVE		1
 
@@ -886,6 +889,7 @@ extern "C"
   extern int cci_fetch_size (int req_handle, int fetch_size);
   extern int cci_fetch (int req_handle, T_CCI_ERROR * err_buf);
   extern int cci_get_data (int req_handle, int col_no, int type, void *value, int *indicator);
+  extern int cci_get_data_type (int req_handle, int col_no, T_CCI_U_TYPE * type);
   extern int cci_schema_info (int con_handle, T_CCI_SCH_TYPE type, char *arg1,
 			      char *arg2, char flag, T_CCI_ERROR * err_buf);
   extern int cci_get_cur_oid (int req_handle, char *oid_str_buf);
@@ -1036,26 +1040,31 @@ extern "C"
   extern int cci_is_shard (int con_h_id, T_CCI_ERROR * err_buf);
   extern int cci_get_cas_info (int mapped_conn_id, char *info_buf, int buf_length, T_CCI_ERROR * err_buf);
 
-  /* flags of cci_stream_read_open () / cci_stream_read (), and of what they report */
-#define CCI_STREAM_RELEASE_AT_EOF	0x01	/* cci_stream_read_open (), cci_stream_read () */
-#define CCI_STREAM_EOF			0x01	/* reply */
-#define CCI_STREAM_RELEASED		0x02	/* reply: the handle is gone */
+  /* COPY ... FROM STDIN: run the statement with cci_execute () and CCI_EXEC_STREAM, send its data with
+   * cci_stream_send_data (), and end it with cci_stream_end_result () or cci_stream_send_final (), or give it up with
+   * cci_stream_abort (). A refusal by the server returns CCI_ER_DBMS with err_buf->err_code, and the message gives the
+   * reason:
+   *   -1217  any other failure of the stream
+   *   -1218  no stream is open
+   *   -1219  the statement opened its stream for an execute without CCI_EXEC_STREAM, or through
+   *          cci_prepare_and_execute (), which takes no flags; the CAS gave the stream up
+   *   -1220  the request is out of order
+   * The statement may also refuse with an error code of its own. A broker older than PROTOCOL_V13 gets no request: the
+   * call returns CCI_ER_NOT_IMPLEMENTED and the connection stays usable. A SHARD broker carries no stream and returns
+   * CAS_ER_NOT_IMPLEMENTED. */
 
-  extern int cci_stream_init (int mapped_conn_id, int stream_kind, const char *config, int config_len,
-			      T_CCI_ERROR * err_buf);
+  extern int cci_stream_send_data (int mapped_conn_id, const char *data, int data_len, T_CCI_ERROR * err_buf);
+  /* result: the rows COPY loaded, at full width */
+  extern int cci_stream_end_result (int mapped_conn_id, long long *result, T_CCI_ERROR * err_buf);
+  /* cci_stream_end_result () as an int: a value above INT_MAX comes back as INT_MAX. A negative return is an error. */
+  extern int cci_stream_end (int mapped_conn_id, T_CCI_ERROR * err_buf);
+  extern int cci_stream_abort (int mapped_conn_id, T_CCI_ERROR * err_buf);
+  extern int cci_stream_send_final (int mapped_conn_id, const char *data, int data_len, long long *count,
+				    T_CCI_ERROR * err_buf);
+
   /* data_length: the value's bytes, -1 when not known yet (BLOB and CLOB alike; CCI derives the bit length) */
   extern int cci_stream_init_internal_lob (int mapped_conn_id, T_CCI_U_TYPE lob_type, long long data_length,
 					   T_CCI_ERROR * err_buf);
-  extern int cci_stream_send_data (int mapped_conn_id, const char *data, int data_len, T_CCI_ERROR * err_buf);
-  extern int cci_stream_end_result (int mapped_conn_id, long long *result, T_CCI_ERROR * err_buf);
-  extern int cci_stream_end (int mapped_conn_id, T_CCI_ERROR * err_buf);
-  extern int cci_stream_abort (int mapped_conn_id, T_CCI_ERROR * err_buf);
-  extern int cci_stream_read_open (int mapped_conn_id, int stream_kind, const char *config, int config_len,
-				   int first_max, char flags, long long *handle, char *buf, int *nread,
-				   char *reply_flags, T_CCI_ERROR * err_buf);
-  extern int cci_stream_read (int mapped_conn_id, long long handle, char *buf, int max, char flags, int *nread,
-			      char *reply_flags, T_CCI_ERROR * err_buf);
-  extern int cci_stream_release (int mapped_conn_id, long long handle, T_CCI_ERROR * err_buf);
   /* The upload belongs to the binding: re-binding the index or closing the statement before an execute releases it,
    * unless another statement of the connection binds the same token.
    * data_length: the bytes sent. */

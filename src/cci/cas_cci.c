@@ -59,6 +59,7 @@
 #include "porting.h"
 #include "cci_common.h"
 #include "cas_cci.h"
+#include "cci_stream.h"
 #include "cci_handle_mng.h"
 #include "cci_network.h"
 #include "cci_query_execute.h"
@@ -101,9 +102,6 @@ int wsa_initialize ();
   ((c)->broker_info[BROKER_INFO_STATEMENT_POOLING] == CAS_STATEMENT_POOLING_ON)
 #define IS_OUT_TRAN(c) ((c)->con_status == CCI_CON_STATUS_OUT_TRAN)
 #define IS_IN_TRAN(c) ((c)->con_status == CCI_CON_STATUS_IN_TRAN)
-#define IS_STREAM_OPEN(c) \
-  (hm_broker_support_internal_lob (c) \
-   && ((c)->cas_info[CAS_INFO_ADDITIONAL_FLAG] & CAS_INFO_FLAG_MASK_STREAM_OPEN))
 #define IS_FORCE_FAILBACK(c) ((c)->force_failback == 1)
 #define IS_ER_COMMUNICATION(e) \
   ((e) == CCI_ER_COMMUNICATION || (e) == CAS_ER_COMMUNICATION)
@@ -116,6 +114,9 @@ int wsa_initialize ();
 
 #define NEED_TO_RECONNECT(CON,ERR) \
   (IS_ER_COMMUNICATION(ERR) || !hm_broker_reconnect_when_server_down(CON))
+
+/* the bytes a stream request may carry: with its head and net_buf's 1 KiB growth step, its size stays an int */
+#define STREAM_REQUEST_ARG_MAX (INT_MAX - 2048)
 
 /* default value of each datesource property */
 #define CCI_DS_POOL_SIZE_DEFAULT 			10
@@ -184,12 +185,16 @@ static int reset_connect (T_CON_HANDLE * con_handle, T_REQ_HANDLE * req_handle, 
 
 static int bind_param_internal (T_CON_HANDLE * con_handle, T_REQ_HANDLE * req_handle, int index, T_CCI_A_TYPE a_type,
 				void *value, int length, T_CCI_U_TYPE u_type, char flag);
-static bool has_open_lob_reader (T_CON_HANDLE * con_handle);
 static int internal_lob_bind_upload (T_CON_HANDLE * con_handle, T_REQ_HANDLE * req_handle, int index,
 				     T_CCI_U_TYPE u_type, T_INTERNAL_LOB_HANDLE * lob);
 static int internal_lob_read_ref (T_CON_HANDLE * con_handle, int mapped_conn_id, T_INTERNAL_LOB_HANDLE * lob,
 				  INT64 pos, int length, char *buf);
 static void internal_lob_free (void *lob);
+
+static int stream_refuse_args (T_CCI_ERROR * err_buf);
+static int stream_get_connection (int mapped_conn_id, T_CON_HANDLE ** con_handle, T_CCI_ERROR * err_buf);
+static int stream_put_connection (T_CON_HANDLE * con_handle, int error, T_CCI_ERROR * err_buf);
+static bool stream_resend_open (T_CON_HANDLE * con_handle, int *error, bool * resent);
 
 /************************************************************************
  * INTERFACE VARIABLES							*
@@ -2293,7 +2298,14 @@ cci_close_req_handle (int mapped_stmt_id)
 
   qe_discard_unsent_uploads (con_handle, req_handle, -1);
 
-  if (DOES_CONNECTION_HAVE_STMT_POOL (con_handle) && req_handle->sql_text != NULL)
+  /* with an upload open the CAS refuses the cursor close a holdable pooled statement sends, so the statement is closed
+   * instead: its server handle, and the cursor with it, goes with the first PREPARE after the upload */
+  if (DOES_CONNECTION_HAVE_STMT_POOL (con_handle) && req_handle->sql_text != NULL
+      && hm_get_con_handle_holdable (con_handle) && hm_stream_upload_open (con_handle))
+    {
+      hm_pool_drop_statement_from_use (con_handle, req_handle);
+    }
+  else if (DOES_CONNECTION_HAVE_STMT_POOL (con_handle) && req_handle->sql_text != NULL)
     {
       qe_close_query_result (req_handle, con_handle);
 
@@ -2301,8 +2313,8 @@ cci_close_req_handle (int mapped_stmt_id)
       req_handle_content_free_for_pool (req_handle);
 
       /* an open download or upload holds the transaction; the CAS commits when it ends */
-      if (con_handle->autocommit_mode == CCI_AUTOCOMMIT_TRUE && IS_IN_TRAN (con_handle) && !IS_STREAM_OPEN (con_handle)
-	  && !has_open_lob_reader (con_handle))
+      if (con_handle->autocommit_mode == CCI_AUTOCOMMIT_TRUE && IS_IN_TRAN (con_handle)
+	  && !hm_stream_holds_tran (con_handle))
 	{
 	  T_CCI_ERROR err_buf;
 	  qe_end_tran (con_handle, CCI_TRAN_ROLLBACK, &err_buf);
@@ -2449,6 +2461,45 @@ cci_get_data (int mapped_stmt_id, int col_no, int a_type, void *value, int *indi
   reset_error_buffer (&(con_handle->err_buf));
 
   error = qe_get_data (con_handle, req_handle, col_no, a_type, value, indicator);
+
+  con_handle->used = false;
+
+  return error;
+}
+
+/*
+ * The type of the value at col_no of the current tuple. A column of a CALL or of an expression of host
+ * variables has no type in the result info (CCI_U_TYPE_NULL), and the CAS sends the type with every value;
+ * this gives that type, and the type of the result info for any other column. CCI_U_TYPE_NULL for a NULL.
+ * The type is a T_CCI_U_TYPE to compare with CCI_U_TYPE_* as it is (CCI_U_TYPE_DATETIMELTZ, CCI_U_TYPE_JSON),
+ * not the encoding of CCI_GET_RESULT_INFO_TYPE(); a collection is CCI_U_TYPE_SET, CCI_U_TYPE_MULTISET or
+ * CCI_U_TYPE_SEQUENCE.
+ */
+int
+cci_get_data_type (int mapped_stmt_id, int col_no, T_CCI_U_TYPE * type)
+{
+  T_REQ_HANDLE *req_handle = NULL;
+  T_CON_HANDLE *con_handle = NULL;
+  int error = 0;
+
+#ifdef CCI_FULL_DEBUG
+  CCI_DEBUG_PRINT (print_debug_msg
+		   ("(%d:%d)cci_get_data_type: %d", CON_ID (mapped_stmt_id), REQ_ID (mapped_stmt_id), col_no));
+#endif
+
+  if (type == NULL)
+    {
+      return CCI_ER_INVALID_ARGS;
+    }
+
+  error = hm_get_statement (mapped_stmt_id, &con_handle, &req_handle);
+  if (error != CCI_ER_NO_ERROR)
+    {
+      return error;
+    }
+  reset_error_buffer (&(con_handle->err_buf));
+
+  error = qe_get_data_type (req_handle, col_no, type);
 
   con_handle->used = false;
 
@@ -4743,7 +4794,7 @@ cci_get_err_msg_internal (int error)
       return "Invalid T_CCI_A_TYPE value";
 
     case CCI_ER_NOT_BIND:
-      return "Not used";
+      return "Not all the parameters are bound";
 
     case CCI_ER_PARAM_NAME:
       return "Invalid T_CCI_DB_PARAM value";
@@ -4857,12 +4908,12 @@ cci_get_err_msg_internal (int error)
     case CCI_ER_NOT_SUPPORTED_PROTOCOL:
       return "Not supported by the connected server. It needs a server using PROTOCOL_V13 or later.";
 
-    case CCI_ER_NOT_IMPLEMENTED:
-      return "Not implemented";
-
     case CCI_ER_SSL_CERT_VERIFY:
       return "The server certificate could not be verified (check sslca, and the certificate's validity period and "
 	"subject alternative names)";
+
+    case CCI_ER_NOT_IMPLEMENTED:
+      return "Attempt to use a not supported service";
 
     case CAS_ER_INTERNAL:
       return "Not used";
@@ -4944,6 +4995,9 @@ cci_get_err_msg_internal (int error)
 
     case CAS_ER_HOLDABLE_NOT_ALLOWED:
       return "Holdable results may not be updatable or sensitive";
+
+    case CAS_ER_NOT_IMPLEMENTED:
+      return "Attempt to use a not supported service";
 
     case CAS_ER_MAX_CLIENT_EXCEEDED:
       return "Proxy refused client connection. max clients exceeded";
@@ -5241,6 +5295,7 @@ cas_connect_internal (T_CON_HANDLE * con_handle, T_CCI_ERROR * err_buf, int *con
   CLOSE_SOCKET (con_handle->sock_fd);
   con_handle->sock_fd = INVALID_SOCKET;
   con_handle->con_status = CCI_CON_STATUS_OUT_TRAN;
+  hm_stream_handle_clear (con_handle);
 
   if (con_handle->alter_host_count == 0)
     {
@@ -6974,6 +7029,320 @@ cci_get_cas_info (int mapped_conn_id, char *info_buf, int buf_length, T_CCI_ERRO
   return error;
 }
 
+/*
+ * stream_refuse_args () - Report invalid arguments of a stream call in err_buf
+ */
+static int
+stream_refuse_args (T_CCI_ERROR * err_buf)
+{
+  reset_error_buffer (err_buf);
+  set_error_buffer (err_buf, CCI_ER_INVALID_ARGS, NULL);
+  return CCI_ER_INVALID_ARGS;
+}
+
+/*
+ * stream_get_connection () - Take the connection for a stream call, with both error buffers reset
+ *   return: the error, also in err_buf, when the connection cannot be had
+ */
+static int
+stream_get_connection (int mapped_conn_id, T_CON_HANDLE ** con_handle, T_CCI_ERROR * err_buf)
+{
+  int error;
+
+  reset_error_buffer (err_buf);
+  error = hm_get_connection (mapped_conn_id, con_handle);
+  if (error != CCI_ER_NO_ERROR)
+    {
+      set_error_buffer (err_buf, error, NULL);
+      return error;
+    }
+  reset_error_buffer (&((*con_handle)->err_buf));
+
+  return CCI_ER_NO_ERROR;
+}
+
+/*
+ * stream_put_connection () - Give the connection back after a stream call's request
+ *   return: error
+ *   error(in): the request's error, which goes into the connection's err_buf and from there into err_buf
+ *
+ *   set_error_buffer () keeps an error already in the connection's err_buf, such as the server's refusal.
+ */
+static int
+stream_put_connection (T_CON_HANDLE * con_handle, int error, T_CCI_ERROR * err_buf)
+{
+  if (error < 0)
+    {
+      set_error_buffer (&(con_handle->err_buf), error, NULL);
+    }
+  get_last_error (con_handle, err_buf);
+  con_handle->used = false;
+
+  return error;
+}
+
+/*
+ * stream_resend_open () - Whether to send a stream open again after the error it returned
+ *   error(in/out): the open's error; reset_connect ()'s error when the reconnect fails
+ *   resent(in/out): whether the open went again already; it goes again at most once, since a stream request can be
+ *                   large and one that fails again on a new connection fails for its own sake
+ *
+ *   As in the other cci_* calls that resend out of a transaction: when the error is one a reconnect cures, the
+ *   open goes again, after reset_connect () unless the broker reconnects to the server itself. The stream calls
+ *   set no start time of their own, so the reconnect sets one for login_timeout to count from.
+ */
+static bool
+stream_resend_open (T_CON_HANDLE * con_handle, int *error, bool * resent)
+{
+  if (*resent || !IS_OUT_TRAN (con_handle) || !IS_ER_TO_RECONNECT (*error, con_handle->err_buf.err_code))
+    {
+      return false;
+    }
+  if (NEED_TO_RECONNECT (con_handle, *error))
+    {
+      /* the reconnect takes at most login_timeout, as cci_connect () does */
+      SET_START_TIME_FOR_LOGIN (con_handle);
+      *error = reset_connect (con_handle, NULL, &(con_handle->err_buf));
+      RESET_START_TIME (con_handle);
+      if (*error != CCI_ER_NO_ERROR)
+	{
+	  return false;
+	}
+    }
+
+  /* the first try's error must not outlive a resend that succeeds */
+  reset_error_buffer (&(con_handle->err_buf));
+  *resent = true;
+  return true;
+}
+
+int
+cci_stream_send_data (int mapped_conn_id, const char *data, int data_len, T_CCI_ERROR * err_buf)
+{
+  T_CON_HANDLE *con_handle = NULL;
+  int error;
+
+  if (data == NULL || data_len <= 0 || data_len > STREAM_REQUEST_ARG_MAX)
+    {
+      return stream_refuse_args (err_buf);
+    }
+
+  error = stream_get_connection (mapped_conn_id, &con_handle, err_buf);
+  if (error != CCI_ER_NO_ERROR)
+    {
+      return error;
+    }
+
+  error = qe_stream_send_data (con_handle, data, data_len, &(con_handle->err_buf));
+  return stream_put_connection (con_handle, error, err_buf);
+}
+
+/* cci_stream_end_result () - End the stream and take the value its kind defines */
+int
+cci_stream_end_result (int mapped_conn_id, long long *result, T_CCI_ERROR * err_buf)
+{
+  T_CON_HANDLE *con_handle = NULL;
+  int error;
+
+  if (result == NULL)
+    {
+      return stream_refuse_args (err_buf);
+    }
+
+  error = stream_get_connection (mapped_conn_id, &con_handle, err_buf);
+  if (error != CCI_ER_NO_ERROR)
+    {
+      return error;
+    }
+
+  error = qe_stream_end (con_handle, result, &(con_handle->err_buf));
+  return stream_put_connection (con_handle, error, err_buf);
+}
+
+int
+cci_stream_end (int mapped_conn_id, T_CCI_ERROR * err_buf)
+{
+  long long result = 0;
+  int error = cci_stream_end_result (mapped_conn_id, &result, err_buf);
+
+  if (error < 0)
+    {
+      return error;
+    }
+  return (result > INT_MAX) ? INT_MAX : (int) result;
+}
+
+/*
+ * cci_stream_init () - Open a stream of a kind whose client half is the driver
+ *   config, config_len: the kind's config, starting with its version (a big-endian int)
+ *   flags, data, data_len: CCI_STREAM_FINAL with the whole value, or 0 with a first chunk or none
+ *   count(out): with CCI_STREAM_FINAL, what cci_stream_end_result () would have returned in result
+ */
+int
+cci_stream_init (int mapped_conn_id, int stream_kind, const char *config, int config_len, char flags,
+		 const char *data, int data_len, long long *count, T_CCI_ERROR * err_buf)
+{
+  T_CON_HANDLE *con_handle = NULL;
+  int error;
+  bool resent = false;
+
+  /* data and config go in one request, so they share STREAM_REQUEST_ARG_MAX */
+  if (config_len < 0 || (config_len > 0 && config == NULL) || data_len < 0 || (data_len > 0 && data == NULL)
+      || data_len > STREAM_REQUEST_ARG_MAX - config_len)
+    {
+      return stream_refuse_args (err_buf);
+    }
+
+  error = stream_get_connection (mapped_conn_id, &con_handle, err_buf);
+  if (error != CCI_ER_NO_ERROR)
+    {
+      return error;
+    }
+
+  if (IS_OUT_TRAN (con_handle) && IS_FORCE_FAILBACK (con_handle) && !IS_INVALID_SOCKET (con_handle->sock_fd))
+    {
+      hm_force_close_connection (con_handle);
+    }
+
+  do
+    {
+      error = qe_stream_init (con_handle, stream_kind, config, config_len, flags, data, data_len, count,
+			      &(con_handle->err_buf));
+    }
+  while (stream_resend_open (con_handle, &error, &resent));
+
+  return stream_put_connection (con_handle, error, err_buf);
+}
+
+int
+cci_stream_abort (int mapped_conn_id, T_CCI_ERROR * err_buf)
+{
+  T_CON_HANDLE *con_handle = NULL;
+  int error;
+
+  error = stream_get_connection (mapped_conn_id, &con_handle, err_buf);
+  if (error != CCI_ER_NO_ERROR)
+    {
+      return error;
+    }
+
+  error = qe_stream_abort (con_handle, &(con_handle->err_buf));
+  return stream_put_connection (con_handle, error, err_buf);
+}
+
+/*
+ * cci_stream_send_final () - Send the last chunk and end the stream in one request
+ *   count(out): what cci_stream_end_result () would have returned in result
+ */
+int
+cci_stream_send_final (int mapped_conn_id, const char *data, int data_len, long long *count, T_CCI_ERROR * err_buf)
+{
+  T_CON_HANDLE *con_handle = NULL;
+  int error;
+
+  if (data_len < 0 || (data_len > 0 && data == NULL) || data_len > STREAM_REQUEST_ARG_MAX)
+    {
+      return stream_refuse_args (err_buf);
+    }
+
+  error = stream_get_connection (mapped_conn_id, &con_handle, err_buf);
+  if (error != CCI_ER_NO_ERROR)
+    {
+      return error;
+    }
+
+  error = qe_stream_send_final (con_handle, data, data_len, count, &(con_handle->err_buf));
+  return stream_put_connection (con_handle, error, err_buf);
+}
+
+/*
+ * cci_stream_read_open () - Open a server->client stream
+ *   config, config_len: the kind's config, starting with its version (a big-endian int)
+ *   first_max, flags: 0, 0 to open only; or the bytes buf takes from a first read in the same request, and
+ *                     CCI_STREAM_RELEASE_AT_EOF to leave no handle when that read is the whole value
+ *   handle(out): for cci_stream_read () and cci_stream_release (); 0 when nothing was left open
+ *   reply_flags(out): CCI_STREAM_EOF, CCI_STREAM_RELEASED
+ */
+int
+cci_stream_read_open (int mapped_conn_id, int stream_kind, const char *config, int config_len, int first_max,
+		      char flags, long long *handle, char *buf, int *nread, char *reply_flags, T_CCI_ERROR * err_buf)
+{
+  T_CON_HANDLE *con_handle = NULL;
+  int error;
+  bool resent = false;
+
+  if (config_len < 0 || (config_len > 0 && config == NULL) || config_len > STREAM_REQUEST_ARG_MAX || first_max < 0
+      || (first_max > 0 && buf == NULL) || handle == NULL || nread == NULL || reply_flags == NULL)
+    {
+      return stream_refuse_args (err_buf);
+    }
+
+  error = stream_get_connection (mapped_conn_id, &con_handle, err_buf);
+  if (error != CCI_ER_NO_ERROR)
+    {
+      return error;
+    }
+
+  if (IS_OUT_TRAN (con_handle) && IS_FORCE_FAILBACK (con_handle) && !IS_INVALID_SOCKET (con_handle->sock_fd))
+    {
+      hm_force_close_connection (con_handle);
+    }
+
+  do
+    {
+      error = qe_stream_read_open (con_handle, stream_kind, config, config_len, first_max, flags, handle, buf, nread,
+				   reply_flags, &(con_handle->err_buf));
+    }
+  while (stream_resend_open (con_handle, &error, &resent));
+
+  return stream_put_connection (con_handle, error, err_buf);
+}
+
+int
+cci_stream_read (int mapped_conn_id, long long handle, char *buf, int max, char flags, int *nread,
+		 char *reply_flags, T_CCI_ERROR * err_buf)
+{
+  T_CON_HANDLE *con_handle = NULL;
+  int error;
+
+  if (buf == NULL || max <= 0 || nread == NULL || reply_flags == NULL)
+    {
+      return stream_refuse_args (err_buf);
+    }
+
+  error = stream_get_connection (mapped_conn_id, &con_handle, err_buf);
+  if (error != CCI_ER_NO_ERROR)
+    {
+      return error;
+    }
+
+  error = qe_stream_read (con_handle, handle, buf, max, flags, nread, reply_flags, &(con_handle->err_buf));
+  return stream_put_connection (con_handle, error, err_buf);
+}
+
+int
+cci_stream_release (int mapped_conn_id, long long handle, T_CCI_ERROR * err_buf)
+{
+  T_CON_HANDLE *con_handle = NULL;
+  int error;
+
+  error = stream_get_connection (mapped_conn_id, &con_handle, err_buf);
+  if (error != CCI_ER_NO_ERROR)
+    {
+      return error;
+    }
+
+  error = qe_stream_release (con_handle, handle, &(con_handle->err_buf));
+  /* out of a transaction the CAS holds no download handle, so a lost connection left nothing to release */
+  if (IS_OUT_TRAN (con_handle) && IS_ER_TO_RECONNECT (error, con_handle->err_buf.err_code))
+    {
+      reset_error_buffer (&(con_handle->err_buf));
+      error = CCI_ER_NO_ERROR;
+    }
+
+  return stream_put_connection (con_handle, error, err_buf);
+}
+
 static void
 cci_stream_pack_int64 (char *ptr, unsigned long long value)
 {
@@ -7015,7 +7384,8 @@ cci_stream_init_internal_lob (int mapped_conn_id, T_CCI_U_TYPE lob_type, long lo
       return CCI_ER_INVALID_ARGS;
     }
   internal_lob_upload_config (config, lob_type, data_length, INTERNAL_LOB_LOGICAL_LENGTH (lob_type, data_length));
-  return cci_stream_init (mapped_conn_id, STREAM_KIND_INTERNAL_LOB, config, sizeof (config), err_buf);
+  /* opens only: the value follows in cci_stream_send_data () */
+  return cci_stream_init (mapped_conn_id, STREAM_KIND_INTERNAL_LOB, config, sizeof (config), 0, NULL, 0, NULL, err_buf);
 }
 
 int
@@ -7041,256 +7411,6 @@ cci_bind_internal_lob_upload (int mapped_stmt_id, int index, T_CCI_U_TYPE lob_ty
 					   INTERNAL_LOB_LOGICAL_LENGTH (lob_type, data_length));
     }
   con_handle->used = false;
-  return error;
-}
-
-int
-cci_stream_init (int mapped_conn_id, int stream_kind, const char *config, int config_len, T_CCI_ERROR * err_buf)
-{
-  T_CON_HANDLE *con_handle = NULL;
-  int error;
-
-  reset_error_buffer (err_buf);
-  if (stream_kind < 0 || config_len < 0 || (config_len > 0 && config == NULL))
-    {
-      set_error_buffer (err_buf, CCI_ER_INVALID_ARGS, NULL);
-      return CCI_ER_INVALID_ARGS;
-    }
-  error = hm_get_connection (mapped_conn_id, &con_handle);
-  if (error != CCI_ER_NO_ERROR)
-    {
-      set_error_buffer (err_buf, error, NULL);
-      return error;
-    }
-  reset_error_buffer (&con_handle->err_buf);
-  error = qe_stream_init (con_handle, stream_kind, config, config_len, &con_handle->err_buf);
-  while (IS_OUT_TRAN (con_handle) && IS_ER_TO_RECONNECT (error, con_handle->err_buf.err_code))
-    {
-      if (NEED_TO_RECONNECT (con_handle, error))
-	{
-	  /* Finally, reset_connect will return ER_TIMEOUT */
-	  error = reset_connect (con_handle, NULL, &(con_handle->err_buf));
-	  if (error != CCI_ER_NO_ERROR)
-	    {
-	      break;
-	    }
-	}
-      error = qe_stream_init (con_handle, stream_kind, config, config_len, &con_handle->err_buf);
-    }
-  if (error < 0)
-    {
-      set_error_buffer (&con_handle->err_buf, error, NULL);
-    }
-  get_last_error (con_handle, err_buf);
-  con_handle->used = false;
-  return error;
-}
-
-int
-cci_stream_send_data (int mapped_conn_id, const char *data, int data_len, T_CCI_ERROR * err_buf)
-{
-  T_CON_HANDLE *con_handle = NULL;
-  int error = CCI_ER_NO_ERROR;
-
-  reset_error_buffer (err_buf);
-  if (data == NULL || data_len <= 0)
-    {
-      set_error_buffer (err_buf, CCI_ER_INVALID_ARGS, NULL);
-      return CCI_ER_INVALID_ARGS;
-    }
-  error = hm_get_connection (mapped_conn_id, &con_handle);
-  if (error != CCI_ER_NO_ERROR)
-    {
-      set_error_buffer (err_buf, error, NULL);
-      return error;
-    }
-  reset_error_buffer (&con_handle->err_buf);
-  error = qe_stream_send_data (con_handle, data, data_len, &con_handle->err_buf);
-  if (error < 0)
-    {
-      set_error_buffer (&con_handle->err_buf, error, NULL);
-    }
-  get_last_error (con_handle, err_buf);
-  con_handle->used = false;
-  return error;
-}
-
-int
-cci_stream_end_result (int mapped_conn_id, long long *result, T_CCI_ERROR * err_buf)
-{
-  T_CON_HANDLE *con_handle = NULL;
-  INT64 stream_result = 0;
-  int error;
-
-  reset_error_buffer (err_buf);
-  if (result == NULL)
-    {
-      set_error_buffer (err_buf, CCI_ER_INVALID_ARGS, NULL);
-      return CCI_ER_INVALID_ARGS;
-    }
-  error = hm_get_connection (mapped_conn_id, &con_handle);
-  if (error != CCI_ER_NO_ERROR)
-    {
-      set_error_buffer (err_buf, error, NULL);
-      return error;
-    }
-  reset_error_buffer (&con_handle->err_buf);
-  error = qe_stream_end (con_handle, &stream_result, &con_handle->err_buf);
-  if (error == CCI_ER_NO_ERROR)
-    {
-      *result = (long long) stream_result;
-    }
-  if (error < 0)
-    {
-      set_error_buffer (&con_handle->err_buf, error, NULL);
-    }
-  get_last_error (con_handle, err_buf);
-  con_handle->used = false;
-  return error;
-}
-
-int
-cci_stream_end (int mapped_conn_id, T_CCI_ERROR * err_buf)
-{
-  long long result = 0;
-  int error = cci_stream_end_result (mapped_conn_id, &result, err_buf);
-  if (error < 0)
-    {
-      return error;
-    }
-  if (result > INT_MAX)
-    {
-      return INT_MAX;
-    }
-  return (int) result;
-}
-
-int
-cci_stream_abort (int mapped_conn_id, T_CCI_ERROR * err_buf)
-{
-  T_CON_HANDLE *con_handle = NULL;
-  int error;
-
-  reset_error_buffer (err_buf);
-  error = hm_get_connection (mapped_conn_id, &con_handle);
-  if (error != CCI_ER_NO_ERROR)
-    {
-      set_error_buffer (err_buf, error, NULL);
-      return error;
-    }
-  reset_error_buffer (&con_handle->err_buf);
-  error = qe_stream_abort (con_handle, &con_handle->err_buf);
-  if (error < 0)
-    {
-      set_error_buffer (&con_handle->err_buf, error, NULL);
-    }
-  get_last_error (con_handle, err_buf);
-  con_handle->used = false;
-  return error;
-}
-
-/*
- * cci_stream_read_open () - Open a server->client stream
- *   first_max, flags: 0, 0 to open only; or the bytes buf takes from a first read in the same request, and
- *                     CAS_STREAM_FLAG_RELEASE_AT_EOF to leave no handle when that read is the whole value
- *   handle(out): for cci_stream_read () and cci_stream_release (); 0 when nothing was left open
- *   reply_flags(out): CAS_STREAM_FLAG_EOF, CAS_STREAM_FLAG_RELEASED
- */
-int
-cci_stream_read_open (int mapped_conn_id, int stream_kind, const char *config, int config_len, int first_max,
-		      char flags, long long *handle, char *buf, int *nread, char *reply_flags, T_CCI_ERROR * err_buf)
-{
-  T_CON_HANDLE *con_handle = NULL;
-  int error = CCI_ER_NO_ERROR;
-
-  reset_error_buffer (err_buf);
-  if (config_len < 0 || (config_len > 0 && config == NULL) || first_max < 0 || (first_max > 0 && buf == NULL)
-      || handle == NULL || nread == NULL || reply_flags == NULL)
-    {
-      set_error_buffer (err_buf, CCI_ER_INVALID_ARGS, NULL);
-      return CCI_ER_INVALID_ARGS;
-    }
-
-  error = hm_get_connection (mapped_conn_id, &con_handle);
-  if (error != CCI_ER_NO_ERROR)
-    {
-      set_error_buffer (err_buf, error, NULL);
-      return error;
-    }
-  reset_error_buffer (&(con_handle->err_buf));
-
-  error = qe_stream_read_open (con_handle, stream_kind, config, config_len, first_max, flags, handle, buf, nread,
-			       reply_flags, &(con_handle->err_buf));
-  if (error < 0)
-    {
-      set_error_buffer (&(con_handle->err_buf), error, NULL);
-    }
-
-  get_last_error (con_handle, err_buf);
-  con_handle->used = false;
-
-  return error;
-}
-
-int
-cci_stream_read (int mapped_conn_id, long long handle, char *buf, int max, char flags, int *nread,
-		 char *reply_flags, T_CCI_ERROR * err_buf)
-{
-  T_CON_HANDLE *con_handle = NULL;
-  int error = CCI_ER_NO_ERROR;
-
-  reset_error_buffer (err_buf);
-  if (buf == NULL || max <= 0 || nread == NULL || reply_flags == NULL)
-    {
-      set_error_buffer (err_buf, CCI_ER_INVALID_ARGS, NULL);
-      return CCI_ER_INVALID_ARGS;
-    }
-
-  error = hm_get_connection (mapped_conn_id, &con_handle);
-  if (error != CCI_ER_NO_ERROR)
-    {
-      set_error_buffer (err_buf, error, NULL);
-      return error;
-    }
-  reset_error_buffer (&(con_handle->err_buf));
-
-  error = qe_stream_read (con_handle, handle, buf, max, flags, nread, reply_flags, &(con_handle->err_buf));
-  if (error < 0)
-    {
-      set_error_buffer (&(con_handle->err_buf), error, NULL);
-    }
-
-  get_last_error (con_handle, err_buf);
-  con_handle->used = false;
-
-  return error;
-}
-
-int
-cci_stream_release (int mapped_conn_id, long long handle, T_CCI_ERROR * err_buf)
-{
-  T_CON_HANDLE *con_handle = NULL;
-  int error = CCI_ER_NO_ERROR;
-
-  reset_error_buffer (err_buf);
-
-  error = hm_get_connection (mapped_conn_id, &con_handle);
-  if (error != CCI_ER_NO_ERROR)
-    {
-      set_error_buffer (err_buf, error, NULL);
-      return error;
-    }
-  reset_error_buffer (&(con_handle->err_buf));
-
-  error = qe_stream_release (con_handle, handle, &(con_handle->err_buf));
-  if (error < 0)
-    {
-      set_error_buffer (&(con_handle->err_buf), error, NULL);
-    }
-
-  get_last_error (con_handle, err_buf);
-  con_handle->used = false;
-
   return error;
 }
 
@@ -7331,22 +7451,6 @@ internal_lob_reader_link (T_CON_HANDLE * con_handle, long long token)
       link = &(*link)->next;
     }
   return link;
-}
-
-/* a download whose server handle is still open keeps the CAS in the transaction */
-static bool
-has_open_lob_reader (T_CON_HANDLE * con_handle)
-{
-  T_INTERNAL_LOB_READER *reader;
-
-  for (reader = con_handle->lob_readers; reader != NULL; reader = reader->next)
-    {
-      if (reader->handle != 0)
-	{
-	  return true;
-	}
-    }
-  return false;
 }
 
 /* a new download of the reader's value from reader->pos, its first max bytes into buf */
@@ -7704,7 +7808,7 @@ internal_lob_bind_upload (T_CON_HANDLE * con_handle, T_REQ_HANDLE * req_handle, 
   T_CCI_U_TYPE lob_type = INTERNAL_LOB_TYPE (lob);
   long long logical_length = INTERNAL_LOB_LOGICAL_LENGTH (lob_type, lob->length);
   T_CCI_ERROR ignored;
-  INT64 token = 0;
+  long long token = 0;
   int error;
 
   if (u_type != CCI_U_TYPE_BLOB && u_type != CCI_U_TYPE_CLOB && u_type != CCI_U_TYPE_BFILE
@@ -7723,7 +7827,8 @@ internal_lob_bind_upload (T_CON_HANDLE * con_handle, T_REQ_HANDLE * req_handle, 
 
   reset_error_buffer (&con_handle->err_buf);
   internal_lob_upload_config (config, lob_type, lob->length, logical_length);
-  error = qe_stream_init (con_handle, STREAM_KIND_INTERNAL_LOB, config, sizeof (config), &con_handle->err_buf);
+  error = qe_stream_init (con_handle, STREAM_KIND_INTERNAL_LOB, config, sizeof (config), 0, NULL, 0, NULL,
+			  &con_handle->err_buf);
   while (IS_OUT_TRAN (con_handle) && IS_ER_TO_RECONNECT (error, con_handle->err_buf.err_code))
     {
       if (NEED_TO_RECONNECT (con_handle, error))
@@ -7735,7 +7840,8 @@ internal_lob_bind_upload (T_CON_HANDLE * con_handle, T_REQ_HANDLE * req_handle, 
 	      break;
 	    }
 	}
-      error = qe_stream_init (con_handle, STREAM_KIND_INTERNAL_LOB, config, sizeof (config), &con_handle->err_buf);
+      error = qe_stream_init (con_handle, STREAM_KIND_INTERNAL_LOB, config, sizeof (config), 0, NULL, 0, NULL,
+			      &con_handle->err_buf);
     }
   if (error < 0)
     {

@@ -900,13 +900,14 @@ ut_date_to_str (T_CCI_DATE * value, T_CCI_U_TYPE u_type, char *str, int size)
     {
       snprintf (str, size, "%02d:%02d:%02d", value->hh, value->mm, value->ss);
     }
-  else if (u_type == CCI_U_TYPE_TIMESTAMP)
+  else if (u_type == CCI_U_TYPE_TIMESTAMP || u_type == CCI_U_TYPE_TIMESTAMPTZ || u_type == CCI_U_TYPE_TIMESTAMPLTZ)
     {
+      /* A TIMESTAMP carries whole seconds only, with or without a time zone, so it has no millisecond part. */
       snprintf (str, size, "%04d-%02d-%02d %02d:%02d:%02d", value->yr, value->mon, value->day, value->hh, value->mm,
 		value->ss);
     }
   else
-    {				/* u_type == CCI_U_TYPE_DATETIME */
+    {				/* u_type == CCI_U_TYPE_DATETIME, CCI_U_TYPE_DATETIMETZ or CCI_U_TYPE_DATETIMELTZ */
       snprintf (str, size, "%04d-%02d-%02d %02d:%02d:%02d.%03d", value->yr, value->mon, value->day, value->hh,
 		value->mm, value->ss, value->ms);
     }

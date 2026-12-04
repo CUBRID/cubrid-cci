@@ -86,6 +86,9 @@
 
 #define MAX_CON_HANDLE                  4096
 
+#define CON_STREAM_HANDLE_SLOTS         8
+#define CON_STREAM_HANDLE_MAX           1024	/* the download handles the CAS lets a transaction hold */
+
 /************************************************************************
  * PUBLIC TYPE DEFINITIONS						*
  ************************************************************************/
@@ -259,6 +262,14 @@ typedef struct
   char broker_info[BROKER_INFO_SIZE];
   char cas_info[CAS_INFO_SIZE];
   int cas_id;
+  /* the download handles the CAS holds in this transaction, in an array that grows from CON_STREAM_HANDLE_SLOTS;
+   * stream_handle_overflow when it could not grow */
+  long long *stream_handles;
+  int stream_handle_max;
+  int stream_handle_count;
+  char stream_handle_overflow;
+  /* an upload the driver opened out of a transaction began the transaction the connection is in (qe_stream_init) */
+  char stream_began_tran;
   T_CCI_SESSION_ID session_id;
   T_CCI_DATASOURCE *datasource;
   CCI_MHT_TABLE *stmt_pool;
@@ -387,11 +398,20 @@ extern void hm_create_health_check_th (char useSSL);
 
 extern int hm_pool_restore_used_statements (T_CON_HANDLE * connection);
 extern int hm_pool_add_statement_to_use (T_CON_HANDLE * connection, int statement_id);
+extern int hm_pool_drop_statement_from_use (T_CON_HANDLE * connection, T_REQ_HANDLE * statement);
 
 extern bool hm_is_empty_session (T_CCI_SESSION_ID * id);
 extern void hm_make_empty_session (T_CCI_SESSION_ID * id);
 
 extern void hm_force_close_connection (T_CON_HANDLE * con_handle);
+
+extern void hm_stream_handle_add (T_CON_HANDLE * con_handle, long long handle);
+extern void hm_stream_handle_remove (T_CON_HANDLE * con_handle, long long handle);
+extern void hm_stream_handle_clear (T_CON_HANDLE * con_handle);
+extern void hm_stream_lost (T_CON_HANDLE * con_handle);
+extern bool hm_stream_holds_tran (T_CON_HANDLE * con_handle);
+extern bool hm_cas_predates_streams (T_CON_HANDLE * con_handle);
+extern bool hm_stream_upload_open (T_CON_HANDLE * con_handle);
 
 extern void hm_ssl_free (T_CON_HANDLE * con_handle);
 

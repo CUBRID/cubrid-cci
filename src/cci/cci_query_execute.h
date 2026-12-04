@@ -419,6 +419,7 @@ extern int qe_cursor (T_REQ_HANDLE * req_handle, T_CON_HANDLE * con_handle, int 
 		      T_CCI_ERROR * err_buf);
 extern int qe_fetch (T_REQ_HANDLE * req_handle, T_CON_HANDLE * con_handle, char flag, int result_set_index,
 		     T_CCI_ERROR * err_buf);
+extern int qe_get_data_type (T_REQ_HANDLE * req_handle, int col_no, T_CCI_U_TYPE * type);
 extern int qe_get_data (T_CON_HANDLE * con_handle, T_REQ_HANDLE * req_handle, int col_no, int a_type, void *value,
 			int *indicator);
 extern int qe_get_cur_oid (T_REQ_HANDLE * req_handle, char *oid_str_buf);
@@ -463,7 +464,7 @@ extern int qe_get_data_str (T_VALUE_BUF * conv_val_buf, T_CCI_U_TYPE u_type, cha
 extern int qe_get_data_bigint (T_CCI_U_TYPE u_type, char *col_value_p, void *value);
 extern int qe_get_data_internal_lob (T_CCI_U_TYPE u_type, char *col_value_p, int col_val_size, void *value);
 extern int qe_get_data_ubigint (T_CCI_U_TYPE u_type, char *col_value_p, void *value);
-extern int qe_get_data_int (T_CCI_U_TYPE u_type, char *col_value_p, void *value);
+extern int qe_get_data_int (T_CCI_U_TYPE u_type, char *col_value_p, int col_val_size, void *value);
 extern int qe_get_data_uint (T_CCI_U_TYPE u_type, char *col_value_p, void *value);
 extern int qe_get_data_float (T_CCI_U_TYPE u_type, char *col_value_p, void *value);
 extern int qe_get_data_double (T_CCI_U_TYPE u_type, char *col_value_p, void *value);
@@ -498,11 +499,13 @@ extern int qe_lob_write (T_CON_HANDLE * con_handle, T_LOB * lob, INT64 start_pos
 extern int qe_lob_read (T_CON_HANDLE * con_handle, T_LOB * lob, INT64 start_pos, int length, char *buf,
 			T_CCI_ERROR * err_buf);
 
-extern int qe_stream_init (T_CON_HANDLE * con_handle, int stream_kind, const char *config, int config_len,
-			   T_CCI_ERROR * err_buf);
 extern int qe_stream_send_data (T_CON_HANDLE * con_handle, const char *data, int data_len, T_CCI_ERROR * err_buf);
-extern int qe_stream_end (T_CON_HANDLE * con_handle, INT64 * result, T_CCI_ERROR * err_buf);
+extern int qe_stream_end (T_CON_HANDLE * con_handle, long long *result, T_CCI_ERROR * err_buf);
+extern int qe_stream_init (T_CON_HANDLE * con_handle, int stream_kind, const char *config, int config_len,
+			   char flags, const char *data, int data_len, long long *count, T_CCI_ERROR * err_buf);
 extern int qe_stream_abort (T_CON_HANDLE * con_handle, T_CCI_ERROR * err_buf);
+extern int qe_stream_send_final (T_CON_HANDLE * con_handle, const char *data, int data_len, long long *count,
+				 T_CCI_ERROR * err_buf);
 extern int qe_stream_read_open (T_CON_HANDLE * con_handle, int stream_kind, const char *config, int config_len,
 				int first_max, char flags, long long *handle, char *buf, int *nread, char *reply_flags,
 				T_CCI_ERROR * err_buf);

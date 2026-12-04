@@ -27,6 +27,7 @@ EXPORTS
 	cci_fetch_size
 	cci_fetch
 	cci_get_data
+	cci_get_data_type
 	cci_schema_info
 	cci_get_cur_oid
 	cci_oid_get
@@ -91,15 +92,7 @@ EXPORTS
 	cci_cfile_write
 	cci_cfile_read
 	cci_cfile_free
-	cci_stream_init
 	cci_stream_init_internal_lob
-	cci_stream_send_data
-	cci_stream_end_result
-	cci_stream_end
-	cci_stream_abort
-	cci_stream_read_open
-	cci_stream_read
-	cci_stream_release
 	cci_bind_internal_lob_upload
 	cci_internal_lob_open
 	cci_internal_lob_read
@@ -130,6 +123,12 @@ EXPORTS
 	cci_set_holdability
 	cci_get_holdability
 	cci_get_cas_info
+	
+	cci_stream_send_data
+	cci_stream_end
+	cci_stream_end_result
+	cci_stream_abort
+	cci_stream_send_final
 	
 	cci_log_get
 	cci_log_finalize

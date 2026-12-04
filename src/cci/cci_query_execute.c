@@ -188,7 +188,8 @@ static int bind_value_to_net_buf (T_NET_BUF * net_buf, T_CCI_U_TYPE u_type, void
 				  bool set_default_value, bool typed_null, T_CON_HANDLE * con_handle);
 static int execute_array_info_decode (char *buf, int size, char flag, T_CCI_QUERY_RESULT ** qr, int *res_remain_size);
 static T_CCI_U_TYPE get_basic_utype (T_CCI_U_EXT_TYPE u_ext_type);
-static int parameter_info_decode (char *buf, int size, int num_param, T_CCI_PARAM_INFO ** res_param);
+static bool is_byte_type (T_CCI_U_TYPE u_type);
+static int parameter_info_decode (char *buf, int size, int num_param, bool with_name, T_CCI_PARAM_INFO ** res_param);
 static int decode_fetch_result (T_CON_HANDLE * con_handle, T_REQ_HANDLE * req_handle, char *result_msg_org,
 				char *result_msg_start, int result_msg_size);
 static int qe_close_req_handle_internal (T_REQ_HANDLE * req_handle, T_CON_HANDLE * con_handle, bool force_close);
@@ -440,7 +441,8 @@ qe_prepare (T_REQ_HANDLE * req_handle, T_CON_HANDLE * con_handle, const char *sq
   autocommit_flag = (char) con_handle->autocommit_mode;
   ADD_ARG_BYTES (&net_buf, &autocommit_flag, 1);
 
-  while (con_handle->deferred_close_handle_count > 0)
+  /* with an upload open the CAS refuses the whole PREPARE, closes included, so they wait for the next one */
+  while (!hm_stream_upload_open (con_handle) && con_handle->deferred_close_handle_count > 0)
     {
       ADD_ARG_INT (&net_buf, con_handle->deferred_close_handle_list[--con_handle->deferred_close_handle_count]);
     }
@@ -559,6 +561,12 @@ qe_bind_param (T_REQ_HANDLE * req_handle, int index, T_CCI_A_TYPE a_type, void *
     }
 
   err_code = bind_value_conversion (a_type, u_type, flag, value, length, &(req_handle->bind_value[index]));
+  if (err_code < 0)
+    {
+      /* A value that could not be converted is not bound: cci_execute() refuses the statement until the
+       * parameter is bound again, instead of sending a NULL, or the value of an earlier CCI_BIND_PTR bind. */
+      req_handle->bind_mode[index] = CCI_PARAM_MODE_UNKNOWN;
+    }
 
   return err_code;
 }
@@ -584,6 +592,16 @@ qe_execute (T_REQ_HANDLE * req_handle, T_CON_HANDLE * con_handle, char flag, int
   bool typed_null;
   int shard_id;
   T_BROKER_VERSION broker_ver;
+
+  /* Every parameter has to be bound, or registered as OUT, before the statement goes to the server, as in JDBC.
+   * A parameter left unbound, or whose value cci_bind_param() could not convert, used to go as NULL. */
+  for (i = 0; i < req_handle->num_bind; i++)
+    {
+      if (req_handle->bind_mode[i] == CCI_PARAM_MODE_UNKNOWN)
+	{
+	  return CCI_ER_NOT_BIND;
+	}
+    }
 
   req_handle->is_fetch_completed = 0;
   QUERY_RESULT_FREE (req_handle);
@@ -817,6 +835,7 @@ qe_prepare_and_execute (T_REQ_HANDLE * req_handle, T_CON_HANDLE * con_handle, ch
   char prepare_flag = 0;
   char execute_flag = CCI_EXEC_QUERY_ALL;
   int prepare_argc_count = 3;
+  int deferred_closes;
   bool use_server_query_cancel = false;
   int shard_id;
   T_BROKER_VERSION broker_ver;
@@ -841,14 +860,16 @@ qe_prepare_and_execute (T_REQ_HANDLE * req_handle, T_CON_HANDLE * con_handle, ch
       func_code = CAS_FC_PREPARE_AND_EXECUTE_FOR_PROTO_V2;
     }
   net_buf_cp_str (&net_buf, &func_code, 1);
-  prepare_argc_count += con_handle->deferred_close_handle_count;
+  /* with an upload open the CAS refuses the whole request, closes included, so they wait for the next one */
+  deferred_closes = hm_stream_upload_open (con_handle) ? 0 : con_handle->deferred_close_handle_count;
+  prepare_argc_count += deferred_closes;
   ADD_ARG_INT (&net_buf, prepare_argc_count);
   ADD_ARG_STR (&net_buf, req_handle->sql_text, sql_stmt_size, con_handle->charset);
   ADD_ARG_BYTES (&net_buf, &prepare_flag, 1);
   autocommit_flag = (char) con_handle->autocommit_mode;
   ADD_ARG_BYTES (&net_buf, &autocommit_flag, 1);
 
-  while (con_handle->deferred_close_handle_count > 0)
+  while (deferred_closes-- > 0)
     {
       ADD_ARG_INT (&net_buf, con_handle->deferred_close_handle_list[--con_handle->deferred_close_handle_count]);
     }
@@ -1329,9 +1350,10 @@ qe_close_req_handle_internal (T_REQ_HANDLE * req_handle, T_CON_HANDLE * con_hand
       return 0;
     }
 
-  if (req_handle->stmt_type == CUBRID_STMT_SELECT || req_handle->stmt_type == CUBRID_STMT_GET_STATS
-      || req_handle->stmt_type == CUBRID_STMT_CALL || req_handle->stmt_type == CUBRID_STMT_CALL_SP
-      || req_handle->stmt_type == CUBRID_STMT_EVALUATE || force_close)
+  /* with an upload open the CAS refuses a close, so it waits for the next PREPARE as the others do */
+  if ((req_handle->stmt_type == CUBRID_STMT_SELECT || req_handle->stmt_type == CUBRID_STMT_GET_STATS
+       || req_handle->stmt_type == CUBRID_STMT_CALL || req_handle->stmt_type == CUBRID_STMT_CALL_SP
+       || req_handle->stmt_type == CUBRID_STMT_EVALUATE || force_close) && !hm_stream_upload_open (con_handle))
     {
       goto send_close_handle_msg;
     }
@@ -1696,28 +1718,20 @@ qe_fetch (T_REQ_HANDLE * req_handle, T_CON_HANDLE * con_handle, char flag, int r
   return 0;
 }
 
-int
-qe_get_data (T_CON_HANDLE * con_handle, T_REQ_HANDLE * req_handle, int col_no, int a_type, void *value, int *indicator)
+/*
+ * The value at col_no of the current tuple and its type: the column type of the result info, or, for
+ * a column whose type the CAS sends with every value (CCI_U_TYPE_NULL in the result info, and every
+ * column of a CALL), the 1 or 2 bytes of type in front of the value. *data_size is -1 for a NULL.
+ */
+static int
+get_column_value (T_REQ_HANDLE * req_handle, int col_no, T_CCI_U_EXT_TYPE * u_ext_type, char **value_p, int *data_size)
 {
   char *col_value_p;
-  T_CCI_U_EXT_TYPE u_ext_type;
-  T_CCI_U_TYPE u_type;
-  T_CCI_U_TYPE value_type;
-  int data_size;
-  int err_code;
   int num_cols;
-  T_BROKER_VERSION broker_ver;
-  bool is_oracle_style_number_return = false;
 
   if (req_handle->is_closed)
     {
       return CCI_ER_RESULT_SET_CLOSED;
-    }
-
-  if ((a_type == CCI_A_TYPE_BFILE || a_type == CCI_A_TYPE_CFILE) && !hm_broker_support_internal_lob (con_handle))
-    {
-      /* an older broker has no BFILE/CFILE: its BLOB/CLOB is fetched as CCI_A_TYPE_BLOB/CLOB */
-      return CAS_ER_VERSION;
     }
 
   if (req_handle->stmt_type == CUBRID_STMT_CALL_SP)
@@ -1744,70 +1758,130 @@ qe_get_data (T_CON_HANDLE * con_handle, T_REQ_HANDLE * req_handle, int col_no, i
 
   if (req_handle->stmt_type == CUBRID_STMT_CALL_SP)
     {
-      u_ext_type = CCI_U_TYPE_NULL;
+      *u_ext_type = CCI_U_TYPE_NULL;
     }
   else
     {
-      u_ext_type = CCI_GET_RESULT_INFO_TYPE (req_handle->col_info, col_no);
+      *u_ext_type = CCI_GET_RESULT_INFO_TYPE (req_handle->col_info, col_no);
     }
 
-  NET_STR_TO_INT (data_size, col_value_p);
-  if (data_size <= 0)
+  /*
+   * The CAS sends -1 as the size of a NULL. A size of 0 is a value with no bytes, which only BIT and BIT VARYING
+   * can have (B''), so 0 still means NULL for every other type, as before.
+   */
+  NET_STR_TO_INT (*data_size, col_value_p);
+  if (*data_size < 0 || (*data_size == 0 && !is_byte_type (get_basic_utype (*u_ext_type))))
     {
-      *indicator = -1;
-      if (a_type == CCI_A_TYPE_STR || a_type == CCI_A_TYPE_SET || a_type == CCI_A_TYPE_BFILE
-	  || a_type == CCI_A_TYPE_CFILE || a_type == CCI_A_TYPE_BLOB || a_type == CCI_A_TYPE_CLOB)
-	{
-	  *((void **) value) = NULL;
-	}
-      return 0;
+      *data_size = -1;
+      return CCI_ER_NO_ERROR;
     }
 
   col_value_p += NET_SIZE_INT;
-  if (u_ext_type == CCI_U_TYPE_NULL)
+  if (*u_ext_type == CCI_U_TYPE_NULL)
     {
       char basic_type, set_type;
 
-      if (data_size <= NET_SIZE_BYTE)
+      /* The type comes in front of the value here, so the size counts its 1 or 2 bytes too. */
+      if (*data_size < NET_SIZE_BYTE)
 	{
-	  *indicator = -1;
-	  if (a_type == CCI_A_TYPE_STR || a_type == CCI_A_TYPE_SET || a_type == CCI_A_TYPE_BFILE
-	      || a_type == CCI_A_TYPE_CFILE || a_type == CCI_A_TYPE_BLOB || a_type == CCI_A_TYPE_CLOB)
-	    {
-	      *((void **) value) = NULL;
-	    }
-	  return 0;
+	  *data_size = -1;
+	  return CCI_ER_NO_ERROR;
 	}
 
       NET_STR_TO_BYTE (basic_type, col_value_p);
-      data_size -= NET_SIZE_BYTE;
+      *data_size -= NET_SIZE_BYTE;
       col_value_p += NET_SIZE_BYTE;
 
       if (CCI_NET_TYPE_HAS_2BYTES (basic_type))
 	{
 	  /* type encoded on 2 bytes */
-	  if (data_size <= NET_SIZE_BYTE)
+	  if (*data_size < NET_SIZE_BYTE)
 	    {
-	      *indicator = -1;
-	      if (a_type == CCI_A_TYPE_STR || a_type == CCI_A_TYPE_SET || a_type == CCI_A_TYPE_BFILE
-		  || a_type == CCI_A_TYPE_CFILE || a_type == CCI_A_TYPE_BLOB || a_type == CCI_A_TYPE_CLOB)
-		{
-		  *((void **) value) = NULL;
-		}
-	      return 0;
+	      *data_size = -1;
+	      return CCI_ER_NO_ERROR;
 	    }
 
 	  NET_STR_TO_BYTE (set_type, col_value_p);
-	  data_size -= NET_SIZE_BYTE;
+	  *data_size -= NET_SIZE_BYTE;
 	  col_value_p += NET_SIZE_BYTE;
 
-	  u_ext_type = get_ext_utype_from_net_bytes ((T_CCI_U_TYPE) basic_type, (T_CCI_U_TYPE) set_type);
+	  *u_ext_type = get_ext_utype_from_net_bytes ((T_CCI_U_TYPE) basic_type, (T_CCI_U_TYPE) set_type);
 	}
       else
 	{
 	  /* legacy server */
-	  u_ext_type = basic_type;
+	  *u_ext_type = basic_type;
 	}
+
+      if (*data_size == 0 && !is_byte_type (get_basic_utype (*u_ext_type)))
+	{
+	  *data_size = -1;
+	  return CCI_ER_NO_ERROR;
+	}
+    }
+
+  *value_p = col_value_p;
+  return CCI_ER_NO_ERROR;
+}
+
+/*
+ * The type of the value at col_no of the current tuple (see get_column_value), CCI_U_TYPE_NULL for a NULL.
+ * For a column of a CALL or of an expression of host variables, the result info holds no type, and this is
+ * the only way to learn the type of a value, as the JDBC driver learns it to build its object.
+ * The type is a basic one, as qe_get_data() reads it: CCI_U_TYPE_DATETIMELTZ, not the 2-byte encoding of
+ * get_ext_utype_from_net_bytes(), and CCI_U_TYPE_SET, CCI_U_TYPE_MULTISET or CCI_U_TYPE_SEQUENCE for a
+ * collection.
+ */
+int
+qe_get_data_type (T_REQ_HANDLE * req_handle, int col_no, T_CCI_U_TYPE * type)
+{
+  T_CCI_U_EXT_TYPE u_ext_type;
+  char *col_value_p = NULL;
+  int data_size;
+  int err_code;
+
+  *type = CCI_U_TYPE_NULL;
+  err_code = get_column_value (req_handle, col_no, &u_ext_type, &col_value_p, &data_size);
+  if (err_code < 0)
+    {
+      return err_code;
+    }
+  if (data_size >= 0)
+    {
+      *type = get_basic_utype (u_ext_type);
+    }
+  return CCI_ER_NO_ERROR;
+}
+
+int
+qe_get_data (T_CON_HANDLE * con_handle, T_REQ_HANDLE * req_handle, int col_no, int a_type, void *value, int *indicator)
+{
+  char *col_value_p = NULL;
+  T_CCI_U_EXT_TYPE u_ext_type;
+  T_CCI_U_TYPE u_type;
+  T_CCI_U_TYPE value_type;
+  int data_size;
+  int err_code;
+  T_BROKER_VERSION broker_ver;
+  bool is_oracle_style_number_return = false;
+
+  err_code = get_column_value (req_handle, col_no, &u_ext_type, &col_value_p, &data_size);
+  if (err_code < 0)
+    {
+      return err_code;
+    }
+  if ((a_type == CCI_A_TYPE_BFILE || a_type == CCI_A_TYPE_CFILE) && !hm_broker_support_internal_lob (con_handle))
+    {
+      /* an older broker has no BFILE/CFILE: its BLOB/CLOB is fetched as CCI_A_TYPE_BLOB/CLOB */
+      return CAS_ER_VERSION;
+    }
+  if (req_handle->stmt_type == CUBRID_STMT_CALL_SP)
+    {
+      col_no++;			/* the column of the value, as get_column_value() counts it */
+    }
+  if (data_size < 0)
+    {
+      goto null_value;
     }
 
   u_type = get_basic_utype (u_ext_type);
@@ -1842,7 +1916,7 @@ qe_get_data (T_CON_HANDLE * con_handle, T_REQ_HANDLE * req_handle, int col_no, i
       err_code = qe_get_data_ubigint (u_type, col_value_p, value);
       break;
     case CCI_A_TYPE_INT:
-      err_code = qe_get_data_int (u_type, col_value_p, value);
+      err_code = qe_get_data_int (u_type, col_value_p, data_size, value);
       break;
     case CCI_A_TYPE_UINT:
       err_code = qe_get_data_uint (u_type, col_value_p, value);
@@ -1903,6 +1977,15 @@ qe_get_data (T_CON_HANDLE * con_handle, T_REQ_HANDLE * req_handle, int col_no, i
     }
 
   return err_code;
+
+null_value:
+  *indicator = -1;
+  if (a_type == CCI_A_TYPE_STR || a_type == CCI_A_TYPE_SET || a_type == CCI_A_TYPE_BFILE || a_type == CCI_A_TYPE_CFILE
+      || a_type == CCI_A_TYPE_BLOB || a_type == CCI_A_TYPE_CLOB)
+    {
+      *((void **) value) = NULL;
+    }
+  return 0;
 }
 
 int
@@ -3387,7 +3470,7 @@ qe_get_data_str (T_VALUE_BUF * conv_val_buf, T_CCI_U_TYPE u_type, char *col_valu
       {
 	int data = 0;
 
-	qe_get_data_int (u_type, col_value_p, &data);
+	qe_get_data_int (u_type, col_value_p, col_val_size, &data);
 
 	if (hm_conv_value_buf_alloc (conv_val_buf, 128) < 0)
 	  {
@@ -3790,7 +3873,7 @@ qe_get_data_ubigint (T_CCI_U_TYPE u_type, char *col_value_p, void *value)
 }
 
 int
-qe_get_data_int (T_CCI_U_TYPE u_type, char *col_value_p, void *value)
+qe_get_data_int (T_CCI_U_TYPE u_type, char *col_value_p, int col_val_size, void *value)
 {
   int data = 0;
   int *temp_value = (int *) value;
@@ -3854,6 +3937,12 @@ qe_get_data_int (T_CCI_U_TYPE u_type, char *col_value_p, void *value)
 	NET_STR_TO_FLOAT (f_val, col_value_p);
 	data = (int) f_val;
       }
+      break;
+    case CCI_U_TYPE_BIT:
+    case CCI_U_TYPE_VARBIT:
+      /* CUBRID has no BOOLEAN, so a BIT(8) serves as one: 1 when the first byte is not 0, as JDBC getBoolean()
+       * and getObject() read it. An empty BIT is 0. */
+      data = (col_val_size > 0 && col_value_p[0] != 0) ? 1 : 0;
       break;
     default:
       return CCI_ER_TYPE_CONVERSION;
@@ -4349,7 +4438,14 @@ qe_get_query_info (T_REQ_HANDLE * req_handle, T_CON_HANDLE * con_handle, char lo
   ADD_ARG_INT (&net_buf, req_handle->server_handle_id);
   ADD_ARG_BYTES (&net_buf, &log_type, 1);
 
-  if (req_handle->sql_text)
+  /*
+   * For a statement with host variables executed with CCI_EXEC_QUERY_INFO and without CCI_EXEC_QUERY_ALL,
+   * send the server handle alone, to get the plan of that execution, as the JDBC driver does
+   * (UStatement.getQueryplan). For any other statement, send the text with the handle, as before.
+   */
+  if (req_handle->sql_text
+      && !(req_handle->num_bind > 0 && (req_handle->execute_flag & CCI_EXEC_QUERY_INFO)
+	   && !(req_handle->execute_flag & CCI_EXEC_QUERY_ALL)))
     {
       int sql_stmt_size;
 
@@ -4473,7 +4569,9 @@ qe_get_param_info (T_REQ_HANDLE * req_handle, T_CON_HANDLE * con_handle, T_CCI_P
 
   if (res_param)
     {
-      err_code = parameter_info_decode (result_msg + 4, result_msg_size - 4, num_param, res_param);
+      bool with_name = hm_broker_understand_the_protocol (hm_get_broker_version (con_handle), PROTOCOL_V13);
+
+      err_code = parameter_info_decode (result_msg + 4, result_msg_size - 4, num_param, with_name, res_param);
       if (err_code < 0)
 	{
 	  num_param = err_code;
@@ -7274,8 +7372,15 @@ get_basic_utype (T_CCI_U_EXT_TYPE u_ext_type)
     }
 }
 
+/* A value of a type that is sent as plain bytes can be empty, with a size of 0, and still not be NULL. */
+static bool
+is_byte_type (T_CCI_U_TYPE u_type)
+{
+  return (u_type == CCI_U_TYPE_BIT || u_type == CCI_U_TYPE_VARBIT);
+}
+
 static int
-parameter_info_decode (char *buf, int size, int num_param, T_CCI_PARAM_INFO ** res_param)
+parameter_info_decode (char *buf, int size, int num_param, bool with_name, T_CCI_PARAM_INFO ** res_param)
 {
   T_CCI_PARAM_INFO *param;
   int i;
@@ -7342,6 +7447,26 @@ parameter_info_decode (char *buf, int size, int num_param, T_CCI_PARAM_INFO ** r
       NET_STR_TO_INT (param[i].precision, buf);
       size -= 4;
       buf += 4;
+
+      if (with_name)
+	{
+	  int name_size;
+
+	  if (size < 4)
+	    {
+	      goto param_decode_error;
+	    }
+	  NET_STR_TO_INT (name_size, buf);
+	  size -= 4;
+	  buf += 4;
+
+	  if (name_size < 1 || size < name_size)
+	    {
+	      goto param_decode_error;
+	    }
+	  size -= name_size;
+	  buf += name_size;
+	}
     }
 
   *res_param = param;
@@ -7624,153 +7749,6 @@ get_charset_type (char type)
   return charset;
 }
 
-int
-qe_stream_init (T_CON_HANDLE * con_handle, int stream_kind, const char *config, int config_len, T_CCI_ERROR * err_buf)
-{
-  T_NET_BUF net_buf;
-  char func_code = CAS_FC_STREAM_INIT;
-  char flags = (con_handle->autocommit_mode == CCI_AUTOCOMMIT_TRUE) ? CAS_STREAM_FLAG_AUTO_COMMIT : 0;
-  int err_code;
-  char *result_msg = NULL;
-  int result_msg_size;
-
-  if (!hm_broker_support_internal_lob (con_handle))
-    {
-      return CCI_ER_NOT_SUPPORTED_PROTOCOL;
-    }
-
-  /* kind, config, flags, first chunk (none: the data follows in SEND_DATA) */
-  net_buf_init (&net_buf);
-  net_buf_cp_str (&net_buf, &func_code, 1);
-  ADD_ARG_INT (&net_buf, stream_kind);
-  ADD_ARG_BYTES (&net_buf, config, config_len);
-  ADD_ARG_BYTES (&net_buf, &flags, 1);
-  ADD_ARG_BYTES (&net_buf, NULL, 0);
-  if (net_buf.err_code < 0)
-    {
-      err_code = net_buf.err_code;
-      net_buf_clear (&net_buf);
-      return err_code;
-    }
-
-  err_code = net_send_msg (con_handle, net_buf.data, net_buf.data_size);
-  net_buf_clear (&net_buf);
-  if (err_code < 0)
-    {
-      return err_code;
-    }
-
-  err_code = net_recv_msg (con_handle, &result_msg, &result_msg_size, err_buf);
-  FREE_MEM (result_msg);
-  return err_code;
-}
-
-int
-qe_stream_send_data (T_CON_HANDLE * con_handle, const char *data, int data_len, T_CCI_ERROR * err_buf)
-{
-  T_NET_BUF net_buf;
-  char func_code = CAS_FC_STREAM_SEND_DATA;
-  int err_code;
-  char *result_msg = NULL;
-  int result_msg_size;
-
-  if (!hm_broker_support_internal_lob (con_handle))
-    {
-      return CCI_ER_NOT_SUPPORTED_PROTOCOL;
-    }
-
-  net_buf_init (&net_buf);
-  net_buf_cp_str (&net_buf, &func_code, 1);
-  ADD_ARG_BYTES (&net_buf, data, data_len);
-  if (net_buf.err_code < 0)
-    {
-      err_code = net_buf.err_code;
-      net_buf_clear (&net_buf);
-      return err_code;
-    }
-
-  err_code = net_send_msg (con_handle, net_buf.data, net_buf.data_size);
-  net_buf_clear (&net_buf);
-  if (err_code < 0)
-    {
-      return err_code;
-    }
-
-  err_code = net_recv_msg (con_handle, &result_msg, &result_msg_size, err_buf);
-  FREE_MEM (result_msg);
-  return err_code;
-}
-
-int
-qe_stream_end (T_CON_HANDLE * con_handle, INT64 * result, T_CCI_ERROR * err_buf)
-{
-  T_NET_BUF net_buf;
-  char func_code = CAS_FC_STREAM_END;
-  int err_code;
-  char *result_msg = NULL;
-  int result_msg_size;
-
-  if (!hm_broker_support_internal_lob (con_handle))
-    {
-      return CCI_ER_NOT_SUPPORTED_PROTOCOL;
-    }
-
-  net_buf_init (&net_buf);
-  net_buf_cp_str (&net_buf, &func_code, 1);
-  err_code = net_send_msg (con_handle, net_buf.data, net_buf.data_size);
-  net_buf_clear (&net_buf);
-  if (err_code < 0)
-    {
-      return err_code;
-    }
-
-  err_code = net_recv_msg (con_handle, &result_msg, &result_msg_size, err_buf);
-  if (err_code >= 0 && result_msg != NULL && result_msg_size >= NET_SIZE_INT + NET_SIZE_INT64)
-    {
-      char *ptr = result_msg;
-      int response_code;
-      NET_STR_TO_INT (response_code, ptr);
-      ptr += NET_SIZE_INT;
-      NET_STR_TO_INT64 (*result, ptr);
-      err_code = response_code;
-    }
-  else if (err_code >= 0)
-    {
-      err_code = CCI_ER_COMMUNICATION;
-    }
-
-  FREE_MEM (result_msg);
-  return err_code;
-}
-
-int
-qe_stream_abort (T_CON_HANDLE * con_handle, T_CCI_ERROR * err_buf)
-{
-  T_NET_BUF net_buf;
-  char func_code = CAS_FC_STREAM_ABORT;
-  int err_code;
-  char *result_msg = NULL;
-  int result_msg_size;
-
-  if (!hm_broker_support_internal_lob (con_handle))
-    {
-      return CCI_ER_NOT_SUPPORTED_PROTOCOL;
-    }
-
-  net_buf_init (&net_buf);
-  net_buf_cp_str (&net_buf, &func_code, 1);
-  err_code = net_send_msg (con_handle, net_buf.data, net_buf.data_size);
-  net_buf_clear (&net_buf);
-  if (err_code < 0)
-    {
-      return err_code;
-    }
-
-  err_code = net_recv_msg (con_handle, &result_msg, &result_msg_size, err_buf);
-  FREE_MEM (result_msg);
-  return err_code;
-}
-
 /* send a stream request already in net_buf and take the reply, which starts with the result code */
 static int
 qe_stream_request (T_CON_HANDLE * con_handle, T_NET_BUF * net_buf, char **result_msg, int *result_msg_size,
@@ -7778,11 +7756,12 @@ qe_stream_request (T_CON_HANDLE * con_handle, T_NET_BUF * net_buf, char **result
 {
   int err_code;
 
-  /* the family (45-53) came with PROTOCOL_V13, and an older CAS closes the connection on a code it does not know */
-  if (!hm_broker_support_internal_lob (con_handle))
+  /* the family (45-51) came with PROTOCOL_V13, and an older CAS closes the connection on a code it does not know */
+  if (!hm_broker_understand_the_protocol (hm_get_broker_version (con_handle), PROTOCOL_V13)
+      || hm_cas_predates_streams (con_handle))
     {
       net_buf_clear (net_buf);
-      return CCI_ER_NOT_SUPPORTED_PROTOCOL;
+      return CCI_ER_NOT_IMPLEMENTED;
     }
 
   if (net_buf->err_code < 0)
@@ -7802,23 +7781,83 @@ qe_stream_request (T_CON_HANDLE * con_handle, T_NET_BUF * net_buf, char **result
   return net_recv_msg (con_handle, result_msg, result_msg_size, err_buf);
 }
 
-/* the bytes and flags a READ_OPEN or READ reply carries at ptr, into buf of max bytes */
+/*
+ * qe_stream_bad_reply () - A reply that does not parse: the CAS that sent it cannot be trusted with the rest of the
+ *   session. The connection goes as on a lost reply, which also ends on the server whatever the request opened there,
+ *   and a connection in auto-commit leaves the transaction that went with it.
+ */
 static int
-qe_stream_take_read (char *ptr, char *end, char *buf, int max, int *nread, char *reply_flags)
+qe_stream_bad_reply (T_CON_HANDLE * con_handle)
 {
+  hm_ssl_free (con_handle);
+  CLOSE_SOCKET (con_handle->sock_fd);
+  con_handle->sock_fd = INVALID_SOCKET;
+  hm_stream_lost (con_handle);
+  if (con_handle->autocommit_mode == CCI_AUTOCOMMIT_TRUE)
+    {
+      con_handle->con_status = CCI_CON_STATUS_OUT_TRAN;
+    }
+  return CCI_ER_COMMUNICATION;
+}
+
+/* the 64-bit value a reply carries right after its result code */
+static int
+qe_stream_take_bigint (T_CON_HANDLE * con_handle, char *result_msg, int result_msg_size, INT64 * value)
+{
+  if (result_msg == NULL || result_msg_size < NET_SIZE_INT + NET_SIZE_BIGINT)
+    {
+      return qe_stream_bad_reply (con_handle);
+    }
+
+  NET_STR_TO_BIGINT (*value, result_msg + NET_SIZE_INT);
+  return CCI_ER_NO_ERROR;
+}
+
+/* the count an END-shaped reply carries after its result code */
+static int
+qe_stream_take_count (T_CON_HANDLE * con_handle, int err_code, char *result_msg, int result_msg_size, long long *count)
+{
+  INT64 value = 0;
+  int error;
+
+  if (err_code < 0)
+    {
+      return err_code;
+    }
+  error = qe_stream_take_bigint (con_handle, result_msg, result_msg_size, &value);
+  if (error < 0)
+    {
+      return error;
+    }
+
+  if (count != NULL)
+    {
+      *count = (long long) value;
+    }
+  return err_code;
+}
+
+/* the length, the flags and the bytes a READ_OPEN or READ reply carries at offset, into buf of max bytes */
+static int
+qe_stream_take_read (T_CON_HANDLE * con_handle, char *result_msg, int result_msg_size, int offset, char *buf, int max,
+		     int *nread, char *reply_flags)
+{
+  char *ptr, *end;
   int n, flags;
 
-  if (end - ptr < 2 * NET_SIZE_INT)
+  if (result_msg == NULL || result_msg_size - offset < 2 * NET_SIZE_INT)
     {
-      return CCI_ER_COMMUNICATION;
+      return qe_stream_bad_reply (con_handle);
     }
+  ptr = result_msg + offset;
+  end = result_msg + result_msg_size;
   NET_STR_TO_INT (n, ptr);
   ptr += NET_SIZE_INT;
   NET_STR_TO_INT (flags, ptr);
   ptr += NET_SIZE_INT;
   if (n < 0 || n > max || end - ptr < n)
     {
-      return CCI_ER_COMMUNICATION;
+      return qe_stream_bad_reply (con_handle);
     }
 
   if (n > 0)
@@ -7830,11 +7869,122 @@ qe_stream_take_read (char *ptr, char *end, char *buf, int max, int *nread, char 
   return CCI_ER_NO_ERROR;
 }
 
-/* the flags byte of READ_OPEN and READ: the auto-commit bit goes as RELEASE carries its auto-commit byte */
+/* with CAS_STREAM_FLAG_FINAL in flags, data is the whole value and *count gets what END would return */
+int
+qe_stream_init (T_CON_HANDLE * con_handle, int stream_kind, const char *config, int config_len, char flags,
+		const char *data, int data_len, long long *count, T_CCI_ERROR * err_buf)
+{
+  T_NET_BUF net_buf;
+  char func_code = CAS_FC_STREAM_INIT;
+  int err_code;
+  char *result_msg = NULL;
+  int result_msg_size = 0;
+  bool was_out_of_tran = (con_handle->con_status == CCI_CON_STATUS_OUT_TRAN);
+
+  /* the CAS keeps no auto-commit mode for a driver-opened stream, so the open says it, as the download calls do */
+  flags &= CAS_STREAM_FLAG_FINAL;
+  if (con_handle->autocommit_mode == CCI_AUTOCOMMIT_TRUE)
+    {
+      flags |= CAS_STREAM_FLAG_AUTO_COMMIT;
+    }
+
+  net_buf_init (&net_buf);
+  net_buf_cp_str (&net_buf, &func_code, 1);
+  ADD_ARG_INT (&net_buf, stream_kind);
+  ADD_ARG_BYTES (&net_buf, config, config_len);
+  ADD_ARG_BYTES (&net_buf, &flags, 1);
+  ADD_ARG_BYTES (&net_buf, data, data_len);
+
+  err_code = qe_stream_request (con_handle, &net_buf, &result_msg, &result_msg_size, err_buf);
+  if (flags & CAS_STREAM_FLAG_FINAL)
+    {
+      err_code = qe_stream_take_count (con_handle, err_code, result_msg, result_msg_size, count);
+    }
+  FREE_MEM (result_msg);
+
+  /* a reply in a transaction after a request sent out of one: the open began it */
+  if (was_out_of_tran && con_handle->con_status == CCI_CON_STATUS_IN_TRAN)
+    {
+      con_handle->stream_began_tran = true;
+    }
+
+  return err_code;
+}
+
+int
+qe_stream_abort (T_CON_HANDLE * con_handle, T_CCI_ERROR * err_buf)
+{
+  T_NET_BUF net_buf;
+  char func_code = CAS_FC_STREAM_ABORT;
+
+  net_buf_init (&net_buf);
+  net_buf_cp_str (&net_buf, &func_code, 1);
+
+  return qe_stream_request (con_handle, &net_buf, NULL, NULL, err_buf);
+}
+
+/* *result gets the value the kind defines, such as the rows COPY loaded */
+int
+qe_stream_end (T_CON_HANDLE * con_handle, long long *result, T_CCI_ERROR * err_buf)
+{
+  T_NET_BUF net_buf;
+  char func_code = CAS_FC_STREAM_END;
+  int err_code;
+  char *result_msg = NULL;
+  int result_msg_size = 0;
+
+  net_buf_init (&net_buf);
+  net_buf_cp_str (&net_buf, &func_code, 1);
+
+  err_code = qe_stream_request (con_handle, &net_buf, &result_msg, &result_msg_size, err_buf);
+  err_code = qe_stream_take_count (con_handle, err_code, result_msg, result_msg_size, result);
+  FREE_MEM (result_msg);
+
+  return err_code;
+}
+
+int
+qe_stream_send_data (T_CON_HANDLE * con_handle, const char *data, int data_len, T_CCI_ERROR * err_buf)
+{
+  T_NET_BUF net_buf;
+  char func_code = CAS_FC_STREAM_SEND_DATA;
+
+  net_buf_init (&net_buf);
+  net_buf_cp_str (&net_buf, &func_code, 1);
+  ADD_ARG_BYTES (&net_buf, data, data_len);
+
+  return qe_stream_request (con_handle, &net_buf, NULL, NULL, err_buf);
+}
+
+/* the last chunk and END in one request */
+int
+qe_stream_send_final (T_CON_HANDLE * con_handle, const char *data, int data_len, long long *count,
+		      T_CCI_ERROR * err_buf)
+{
+  T_NET_BUF net_buf;
+  char func_code = CAS_FC_STREAM_SEND_DATA;
+  char flags = CAS_STREAM_FLAG_FINAL;
+  int err_code;
+  char *result_msg = NULL;
+  int result_msg_size = 0;
+
+  net_buf_init (&net_buf);
+  net_buf_cp_str (&net_buf, &func_code, 1);
+  ADD_ARG_BYTES (&net_buf, data, data_len);
+  ADD_ARG_BYTES (&net_buf, &flags, 1);
+
+  err_code = qe_stream_request (con_handle, &net_buf, &result_msg, &result_msg_size, err_buf);
+  err_code = qe_stream_take_count (con_handle, err_code, result_msg, result_msg_size, count);
+  FREE_MEM (result_msg);
+
+  return err_code;
+}
+
+/* the auto-commit bit the download requests carry, as RELEASE carries its auto-commit byte */
 static char
 qe_stream_read_flags (T_CON_HANDLE * con_handle, char flags)
 {
-  /* the caller's own bit only: the same value means RELEASED in a reply */
+  /* the caller sets RELEASE_AT_EOF only: CCI sets AUTO_COMMIT, 0x02, from the connection's mode */
   flags &= CAS_STREAM_FLAG_RELEASE_AT_EOF;
   if (con_handle->autocommit_mode == CCI_AUTOCOMMIT_TRUE)
     {
@@ -7843,7 +7993,7 @@ qe_stream_read_flags (T_CON_HANDLE * con_handle, char flags)
   return flags;
 }
 
-/* the first piece (first_max bytes, 0 to open only) comes back with the handle */
+/* the first piece, up to first_max bytes (0 opens only), comes back with the handle */
 int
 qe_stream_read_open (T_CON_HANDLE * con_handle, int stream_kind, const char *config, int config_len, int first_max,
 		     char flags, long long *handle, char *buf, int *nread, char *reply_flags, T_CCI_ERROR * err_buf)
@@ -7854,36 +8004,50 @@ qe_stream_read_open (T_CON_HANDLE * con_handle, int stream_kind, const char *con
   char *result_msg = NULL;
   int result_msg_size = 0;
   INT64 value = 0;
+  bool was_out_of_tran = (con_handle->con_status == CCI_CON_STATUS_OUT_TRAN);
 
   *handle = 0;
   *nread = 0;
   *reply_flags = 0;
 
-  flags = qe_stream_read_flags (con_handle, flags);
-
   net_buf_init (&net_buf);
   net_buf_cp_str (&net_buf, &func_code, 1);
+  flags = qe_stream_read_flags (con_handle, flags);
   ADD_ARG_INT (&net_buf, stream_kind);
   ADD_ARG_BYTES (&net_buf, config, config_len);
   ADD_ARG_INT (&net_buf, first_max);
   ADD_ARG_BYTES (&net_buf, &flags, 1);
 
   err_code = qe_stream_request (con_handle, &net_buf, &result_msg, &result_msg_size, err_buf);
+  /* the header set IN_TRAN before the body was lost: the transaction this open began went with the CAS */
+  if (err_code < 0 && was_out_of_tran && IS_INVALID_SOCKET (con_handle->sock_fd)
+      && con_handle->autocommit_mode == CCI_AUTOCOMMIT_TRUE)
+    {
+      con_handle->con_status = CCI_CON_STATUS_OUT_TRAN;
+    }
   if (err_code >= 0)
     {
-      if (result_msg == NULL || result_msg_size < NET_SIZE_INT + NET_SIZE_BIGINT)
-	{
-	  err_code = CCI_ER_COMMUNICATION;
-	}
-      else
-	{
-	  NET_STR_TO_BIGINT (value, result_msg + NET_SIZE_INT);
-	  *handle = (long long) value;
-	  err_code = qe_stream_take_read (result_msg + NET_SIZE_INT + NET_SIZE_BIGINT, result_msg + result_msg_size,
-					  buf, first_max, nread, reply_flags);
-	}
+      err_code = qe_stream_take_bigint (con_handle, result_msg, result_msg_size, &value);
+    }
+  if (err_code >= 0)
+    {
+      *handle = (long long) value;
+      err_code =
+	qe_stream_take_read (con_handle, result_msg, result_msg_size, NET_SIZE_INT + NET_SIZE_BIGINT, buf, first_max,
+			     nread, reply_flags);
     }
   FREE_MEM (result_msg);
+  if (err_code < 0)
+    {
+      /* a handle from a reply that failed afterwards went with the connection qe_stream_bad_reply () closed */
+      *handle = 0;
+      *nread = 0;
+      *reply_flags = 0;
+    }
+  if (err_code >= 0 && *handle != 0 && !(*reply_flags & CAS_STREAM_FLAG_RELEASED))
+    {
+      hm_stream_handle_add (con_handle, *handle);
+    }
 
   return err_code;
 }
@@ -7912,17 +8076,15 @@ qe_stream_read (T_CON_HANDLE * con_handle, long long handle, char *buf, int max,
   err_code = qe_stream_request (con_handle, &net_buf, &result_msg, &result_msg_size, err_buf);
   if (err_code >= 0)
     {
-      if (result_msg == NULL || result_msg_size < NET_SIZE_INT)
-	{
-	  err_code = CCI_ER_COMMUNICATION;
-	}
-      else
-	{
-	  err_code = qe_stream_take_read (result_msg + NET_SIZE_INT, result_msg + result_msg_size, buf, max, nread,
-					  reply_flags);
-	}
+      err_code =
+	qe_stream_take_read (con_handle, result_msg, result_msg_size, NET_SIZE_INT, buf, max, nread, reply_flags);
     }
   FREE_MEM (result_msg);
+  /* the server releases a handle whose read failed there, and a server error says nothing of RELEASED */
+  if ((err_code >= 0 && (*reply_flags & CAS_STREAM_FLAG_RELEASED)) || err_code == CCI_ER_DBMS)
+    {
+      hm_stream_handle_remove (con_handle, handle);
+    }
 
   return err_code;
 }
@@ -7933,13 +8095,20 @@ qe_stream_release (T_CON_HANDLE * con_handle, long long handle, T_CCI_ERROR * er
   T_NET_BUF net_buf;
   char func_code = CAS_FC_STREAM_RELEASE;
   char autocommit_flag = (char) con_handle->autocommit_mode;
+  int err_code;
 
   net_buf_init (&net_buf);
   net_buf_cp_str (&net_buf, &func_code, 1);
   ADD_ARG_BIGINT (&net_buf, (INT64) handle);
   ADD_ARG_BYTES (&net_buf, &autocommit_flag, 1);
 
-  return qe_stream_request (con_handle, &net_buf, NULL, NULL, err_buf);
+  err_code = qe_stream_request (con_handle, &net_buf, NULL, NULL, err_buf);
+  if (err_code >= 0)
+    {
+      hm_stream_handle_remove (con_handle, handle);
+    }
+
+  return err_code;
 }
 
 int
