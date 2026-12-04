@@ -7349,11 +7349,37 @@ has_open_lob_reader (T_CON_HANDLE * con_handle)
   return false;
 }
 
+/* a new download of the reader's value from reader->pos, its first max bytes into buf */
+static int
+internal_lob_reader_reopen (T_CON_HANDLE * con_handle, T_INTERNAL_LOB_READER * reader, char *buf, int max, int *nread,
+			    char *reply_flags)
+{
+  char *config;
+  int config_len;
+  long long handle = 0;
+  int error;
+
+  config = internal_lob_read_config (reader->locator, reader->locator_len, reader->pos, &config_len);
+  if (config == NULL)
+    {
+      return CCI_ER_NO_MORE_MEMORY;
+    }
+  error = qe_stream_read_open (con_handle, STREAM_KIND_INTERNAL_LOB_READ, config, config_len, max,
+			       CAS_STREAM_FLAG_RELEASE_AT_EOF, &handle, buf, nread, reply_flags, &con_handle->err_buf);
+  FREE_MEM (config);
+  if (error >= 0)
+    {
+      reader->handle = handle;
+    }
+  return error;
+}
+
 /*
  * cci_internal_lob_open () - Open a download of the value a locator names
  *   token(out): for cci_internal_lob_read () and cci_internal_lob_close ()
  *
- * The open brings the first INTERNAL_LOB_READ_FIRST_CHUNK bytes; the server releases the handle at eof.
+ * The open brings the first INTERNAL_LOB_READ_FIRST_CHUNK bytes; the server releases the handle at eof, or with the
+ * transaction, after which a read opens the value again where it stopped.
  */
 int
 cci_internal_lob_open (int mapped_conn_id, const char *locator, int locator_len, long long start_offset,
@@ -7390,8 +7416,9 @@ cci_internal_lob_open (int mapped_conn_id, const char *locator, int locator_len,
     {
       memset (reader, 0, sizeof (T_INTERNAL_LOB_READER));
       reader->chunk = (char *) MALLOC (INTERNAL_LOB_READ_FIRST_CHUNK);
+      reader->locator = (char *) MALLOC (locator_len);
     }
-  if (config == NULL || reader == NULL || reader->chunk == NULL)
+  if (config == NULL || reader == NULL || reader->chunk == NULL || reader->locator == NULL)
     {
       error = CCI_ER_NO_MORE_MEMORY;
       goto end;
@@ -7422,6 +7449,9 @@ cci_internal_lob_open (int mapped_conn_id, const char *locator, int locator_len,
 
   reader->handle = (reply_flags & CAS_STREAM_FLAG_RELEASED) ? 0 : handle;
   reader->eof = (reply_flags & CAS_STREAM_FLAG_EOF) != 0;
+  memcpy (reader->locator, locator, locator_len);
+  reader->locator_len = locator_len;
+  reader->pos = start_offset + reader->chunk_len;
   if (reader->chunk_len == 0)
     {
       FREE_MEM (reader->chunk);
@@ -7436,6 +7466,7 @@ end:
   if (reader != NULL)
     {
       FREE_MEM (reader->chunk);
+      FREE_MEM (reader->locator);
       FREE_MEM (reader);
     }
   FREE_MEM (config);
@@ -7495,6 +7526,17 @@ cci_internal_lob_read (int mapped_conn_id, long long token, char *buf, int size,
       /* a failed read keeps the handle for cci_internal_lob_close () */
       error = qe_stream_read (con_handle, reader->handle, buf, size, CAS_STREAM_FLAG_RELEASE_AT_EOF, nread,
 			      &reply_flags, &con_handle->err_buf);
+      if (error == CCI_ER_DBMS && con_handle->err_buf.err_code == ER_STREAM_NOT_OPEN)
+	{
+	  /* the server let it go with its transaction: open the value again from here, as internal_lob_read_ref ().
+	   * A failed open keeps the dead handle, so the next read fails again rather than reading as the end. */
+	  reset_error_buffer (&con_handle->err_buf);
+	  error = internal_lob_reader_reopen (con_handle, reader, buf, size, nread, &reply_flags);
+	}
+      if (error >= 0)
+	{
+	  reader->pos += *nread;
+	}
       if (reply_flags & CAS_STREAM_FLAG_RELEASED)
 	{
 	  reader->handle = 0;
@@ -7548,6 +7590,7 @@ cci_internal_lob_close (int mapped_conn_id, long long token, T_CCI_ERROR * err_b
 	  error = qe_stream_release (con_handle, reader->handle, &con_handle->err_buf);
 	}
       FREE_MEM (reader->chunk);
+      FREE_MEM (reader->locator);
       FREE_MEM (reader);
     }
 

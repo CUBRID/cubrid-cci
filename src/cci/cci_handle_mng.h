@@ -214,6 +214,9 @@ struct t_internal_lob_reader
 {
   long long token;
   long long handle;		/* 0 once the server released it */
+  char *locator;		/* to open the value again when the handle went with its transaction */
+  int locator_len;
+  long long pos;		/* offset of the next byte the server sends */
   bool eof;
   char *chunk;
   int chunk_pos;
