@@ -8270,7 +8270,9 @@ qe_bind_internal_lob_upload (T_CON_HANDLE * con_handle, T_REQ_HANDLE * req_handl
 
   marker_value.size = marker_length;
   marker_value.buf = marker;
-  if (index >= 1 && index <= req_handle->num_bind)
+  /* binding the token this index already holds keeps it: releasing it first would leave a dead token bound */
+  if (index >= 1 && index <= req_handle->num_bind
+      && (req_handle->unsent_uploads == NULL || req_handle->unsent_uploads[index - 1] != token))
     {
       qe_discard_unsent_uploads (con_handle, req_handle, index - 1);
     }

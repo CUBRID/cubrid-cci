@@ -4057,7 +4057,8 @@ cci_lob_write (int mapped_conn_id, void *lob, long long start_pos, int length, c
 	  /* a fetched value changes by an UPDATE only */
 	  error = CCI_ER_INVALID_LOB_HANDLE;
 	}
-      else if (start_pos < 0 || length < 0 || start_pos + length > INTERNAL_LOB_MAX_LENGTH)
+      /* compared with the room left, so the sum cannot overflow */
+      else if (start_pos < 0 || length < 0 || start_pos > INTERNAL_LOB_MAX_LENGTH - length)
 	{
 	  error = CCI_ER_INVALID_ARGS;
 	}
