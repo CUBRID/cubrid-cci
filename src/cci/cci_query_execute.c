@@ -163,7 +163,7 @@ typedef enum
  * PRIVATE FUNCTION PROTOTYPES						*
  ************************************************************************/
 
-static int prepare_info_decode (char *buf, int *size, T_REQ_HANDLE * req_handle);
+static int prepare_info_decode (char *buf, int *size, T_REQ_HANDLE * req_handle, bool with_invisible);
 static int out_rs_info_decode (char *buf, int *size, T_REQ_HANDLE * req_handle);
 static int get_cursor_pos (T_REQ_HANDLE * req_handle, int offset, char origin);
 static int fetch_info_decode (char *buf, int size, int num_cols, T_TUPLE_VALUE ** tuple_value, T_FETCH_TYPE fetch_type,
@@ -175,13 +175,14 @@ static int get_data_set (T_CCI_U_EXT_TYPE u_ext_type, char *col_value_p, T_SET *
 static int get_file_size (char *filename);
 #endif
 static int get_column_info (char *buf_p, int *remain_size, T_CCI_COL_INFO ** ret_col_info, char **next_buf_p,
-			    bool is_prepare);
+			    bool is_prepare, bool with_invisible);
+static bool col_info_has_invisible (T_CON_HANDLE * con_handle, char prepare_flag);
 static int oid_get_info_decode (char *buf_p, int remain_size, T_REQ_HANDLE * req_handle, T_CON_HANDLE * con_handle);
 static int schema_info_decode (char *buf_p, int size, T_REQ_HANDLE * req_handle);
 static int col_get_info_decode (char *buf_p, int remain_size, int *col_size, int *col_type, T_REQ_HANDLE * req_handle,
 				T_CON_HANDLE * con_handle);
 
-static int next_result_info_decode (char *buf, int size, T_REQ_HANDLE * req_handle);
+static int next_result_info_decode (char *buf, int size, T_REQ_HANDLE * req_handle, bool with_invisible);
 static int bind_value_conversion (T_CCI_A_TYPE a_type, T_CCI_U_TYPE u_type, char flag, void *value, int length,
 				  T_BIND_VALUE * bind_value);
 static int bind_value_to_net_buf (T_NET_BUF * net_buf, T_CCI_U_TYPE u_type, void *value, int size, char *charset,
@@ -473,7 +474,8 @@ qe_prepare (T_REQ_HANDLE * req_handle, T_CON_HANDLE * con_handle, const char *sq
     }
 
   result_msg_size -= 4;
-  err_code = prepare_info_decode (result_msg + 4, &result_msg_size, req_handle);
+  err_code =
+    prepare_info_decode (result_msg + 4, &result_msg_size, req_handle, col_info_has_invisible (con_handle, flag));
   if (err_code < 0)
     {
       FREE_MEM (result_msg);
@@ -752,7 +754,8 @@ qe_execute (T_REQ_HANDLE * req_handle, T_CON_HANDLE * con_handle, char flag, int
 
       if (include_column_info == 1)
 	{
-	  err_code = prepare_info_decode (msg, &remain_msg_size, req_handle);
+	  err_code = prepare_info_decode (msg, &remain_msg_size, req_handle,
+					  col_info_has_invisible (con_handle, req_handle->prepare_flag));
 	  if (err_code < 0)
 	    {
 	      FREE_MEM (result_msg);
@@ -932,7 +935,7 @@ qe_prepare_and_execute (T_REQ_HANDLE * req_handle, T_CON_HANDLE * con_handle, ch
   result_msg_size -= 4;
   remain_msg_size = result_msg_size;
 
-  err_code = prepare_info_decode (result_msg, &result_msg_size, req_handle);
+  err_code = prepare_info_decode (result_msg, &result_msg_size, req_handle, false);
 
   if (err_code < 0)
     {
@@ -1024,7 +1027,7 @@ qe_prepare_and_execute (T_REQ_HANDLE * req_handle, T_CON_HANDLE * con_handle, ch
 
       if (include_column_info == 1)
 	{
-	  err_code = prepare_info_decode (msg, &remain_msg_size, req_handle);
+	  err_code = prepare_info_decode (msg, &remain_msg_size, req_handle, false);
 	  if (err_code < 0)
 	    {
 	      FREE_MEM (result_msg_org);
@@ -2886,7 +2889,9 @@ qe_next_result (T_REQ_HANDLE * req_handle, char flag, T_CON_HANDLE * con_handle,
 
   hm_req_handle_fetch_buf_free (req_handle);
 
-  err_code = next_result_info_decode (result_msg + 4, result_msg_size - 4, req_handle);
+  err_code =
+    next_result_info_decode (result_msg + 4, result_msg_size - 4, req_handle,
+			     col_info_has_invisible (con_handle, req_handle->prepare_flag));
 
   FREE_MEM (result_msg);
 
@@ -4965,7 +4970,7 @@ col_info_str_keep (char *old_str, char *new_str)
 }
 
 static int
-prepare_info_decode (char *buf, int *size, T_REQ_HANDLE * req_handle)
+prepare_info_decode (char *buf, int *size, T_REQ_HANDLE * req_handle, bool with_invisible)
 {
   int i;
   int num_bind_info;
@@ -5013,7 +5018,7 @@ prepare_info_decode (char *buf, int *size, T_REQ_HANDLE * req_handle)
   remain_size -= NET_SIZE_BYTE;
   cur_p += NET_SIZE_BYTE;
 
-  num_col_info = get_column_info (cur_p, &remain_size, &col_info, NULL, true);
+  num_col_info = get_column_info (cur_p, &remain_size, &col_info, NULL, true, with_invisible);
   if (num_col_info < 0)
     {
       assert (col_info == NULL);
@@ -5097,7 +5102,7 @@ out_rs_info_decode (char *buf, int *size, T_REQ_HANDLE * req_handle)
   remain_size -= NET_SIZE_BYTE;
   cur_p += NET_SIZE_BYTE;
 
-  num_col_info = get_column_info (cur_p, &remain_size, &col_info, NULL, true);
+  num_col_info = get_column_info (cur_p, &remain_size, &col_info, NULL, true, false);
   if (num_col_info < 0)
     {
       return num_col_info;
@@ -5425,8 +5430,22 @@ get_file_size (char *filename)
 }
 #endif
 
+/*
+ * col_info_has_invisible () - whether the column info of a reply ends each column with IS_INVISIBLE
+ *
+ * Note: a PROTOCOL_V13 CAS adds the byte for a CCI_PREPARE_INCLUDE_INVISIBLE prepare, in the PREPARE reply and in
+ *   every reply that sends the column info of that statement again.
+ */
+static bool
+col_info_has_invisible (T_CON_HANDLE * con_handle, char prepare_flag)
+{
+  return (prepare_flag & CCI_PREPARE_INCLUDE_INVISIBLE) != 0
+    && hm_broker_understand_the_protocol (hm_get_broker_version (con_handle), PROTOCOL_V13);
+}
+
 static int
-get_column_info (char *buf_p, int *size, T_CCI_COL_INFO ** ret_col_info, char **next_buf_p, bool is_prepare)
+get_column_info (char *buf_p, int *size, T_CCI_COL_INFO ** ret_col_info, char **next_buf_p, bool is_prepare,
+		 bool with_invisible)
 {
   char *cur_p = buf_p;
   int remain_size = *size;
@@ -5659,6 +5678,17 @@ get_column_info (char *buf_p, int *size, T_CCI_COL_INFO ** ret_col_info, char **
 	  NET_STR_TO_BYTE (col_info[i].is_shared, cur_p);
 	  remain_size -= NET_SIZE_BYTE;
 	  cur_p += NET_SIZE_BYTE;
+
+	  if (with_invisible)
+	    {
+	      if (remain_size < NET_SIZE_BYTE)
+		{
+		  goto get_column_info_error;
+		}
+	      NET_STR_TO_BYTE (col_info[i].is_invisible, cur_p);
+	      remain_size -= NET_SIZE_BYTE;
+	      cur_p += NET_SIZE_BYTE;
+	    }
 	}
     }
 
@@ -5720,7 +5750,7 @@ oid_get_info_decode (char *buf_p, int remain_size, T_REQ_HANDLE * req_handle, T_
 
   size = remain_size;
 
-  num_col_info = get_column_info (cur_p, &size, &col_info, &next_buf_p, false);
+  num_col_info = get_column_info (cur_p, &size, &col_info, &next_buf_p, false, false);
   if (num_col_info < 0)
     {
       assert (col_info == NULL);
@@ -5764,7 +5794,7 @@ schema_info_decode (char *buf_p, int size, T_REQ_HANDLE * req_handle)
   cur_p += 4;
 
   size = remain_size;
-  num_col_info = get_column_info (cur_p, &size, &col_info, NULL, false);
+  num_col_info = get_column_info (cur_p, &size, &col_info, NULL, false, false);
   if (num_col_info < 0)
     {
       assert (col_info == NULL);
@@ -5799,7 +5829,7 @@ col_get_info_decode (char *buf_p, int remain_size, int *col_size, int *col_type,
   cur_p += 1;
 
   size = remain_size;
-  num_col_info = get_column_info (cur_p, &size, &col_info, &next_buf_p, false);
+  num_col_info = get_column_info (cur_p, &size, &col_info, &next_buf_p, false, false);
   if (num_col_info < 0)
     {
       assert (col_info == NULL);
@@ -5839,7 +5869,7 @@ col_get_info_decode (char *buf_p, int remain_size, int *col_size, int *col_type,
 }
 
 static int
-next_result_info_decode (char *buf, int size, T_REQ_HANDLE * req_handle)
+next_result_info_decode (char *buf, int size, T_REQ_HANDLE * req_handle, bool with_invisible)
 {
   int remain_size = size;
   char *cur_p = buf;
@@ -5877,7 +5907,7 @@ next_result_info_decode (char *buf, int size, T_REQ_HANDLE * req_handle)
   cur_p += 1;
 
   size = remain_size;
-  num_col_info = get_column_info (cur_p, &size, &col_info, NULL, true);
+  num_col_info = get_column_info (cur_p, &size, &col_info, NULL, true, with_invisible);
   if (num_col_info < 0)
     {
       assert (col_info == NULL);
