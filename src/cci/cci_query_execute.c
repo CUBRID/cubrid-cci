@@ -958,6 +958,8 @@ qe_prepare_and_execute (T_REQ_HANDLE * req_handle, T_CON_HANDLE * con_handle, ch
   req_handle->cursor_pos = 0;
   req_handle->is_closed = 0;
   req_handle->valid = 1;
+  /* the auto-commit of this reply has already freed the server handle it gave, which is not holdable */
+  hm_follow_auto_end_tran (con_handle, false);
   req_handle->is_from_current_transaction = 1;
 
   if (req_handle->stmt_type == CUBRID_STMT_SELECT)
@@ -7916,11 +7918,16 @@ qe_stream_abort (T_CON_HANDLE * con_handle, T_CCI_ERROR * err_buf)
 {
   T_NET_BUF net_buf;
   char func_code = CAS_FC_STREAM_ABORT;
+  int err_code;
 
   net_buf_init (&net_buf);
   net_buf_cp_str (&net_buf, &func_code, 1);
 
-  return qe_stream_request (con_handle, &net_buf, NULL, NULL, err_buf);
+  err_code = qe_stream_request (con_handle, &net_buf, NULL, NULL, err_buf);
+  /* the CAS rolls back for an abort that succeeds too */
+  hm_follow_auto_end_tran (con_handle, true);
+
+  return err_code;
 }
 
 /* *result gets the value the kind defines, such as the rows COPY loaded */
