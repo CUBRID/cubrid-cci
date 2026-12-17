@@ -910,6 +910,16 @@ hm_conv_value_buf_alloc (T_VALUE_BUF * val_buf, int size)
   return 0;
 }
 
+/* The server handle is gone, and the CAS may give its number to another statement. The number is cleared, so that a
+ * request other than an execute, which prepares the statement again, gets CAS_ER_SRV_HANDLE: 0 is never a server handle. */
+static void
+req_handle_invalidate (T_REQ_HANDLE * req_handle)
+{
+  req_handle->valid = 0;
+  req_handle->server_handle_id = 0;
+  req_handle->shard_id = CCI_SHARD_ID_INVALID;
+}
+
 void
 hm_invalidate_all_req_handle (T_CON_HANDLE * con_handle)
 {
@@ -931,8 +941,7 @@ hm_invalidate_all_req_handle (T_CON_HANDLE * con_handle)
 	  continue;
 	}
 
-      curr_req_handle->valid = 0;
-      curr_req_handle->shard_id = CCI_SHARD_ID_INVALID;
+      req_handle_invalidate (curr_req_handle);
       ++count;
     }
 }
@@ -966,8 +975,7 @@ hm_follow_auto_end_tran (T_CON_HANDLE * con_handle, bool rollback)
 	  continue;
 	}
 
-      req_handle->valid = 0;
-      req_handle->shard_id = CCI_SHARD_ID_INVALID;
+      req_handle_invalidate (req_handle);
     }
 }
 
