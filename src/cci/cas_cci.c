@@ -1328,6 +1328,7 @@ cci_bind_param_array (int mapped_stmt_id, int index, T_CCI_A_TYPE a_type, void *
   else
     {
       index--;
+      qe_bind_value_clear (req_handle, index);
       req_handle->bind_value[index].u_type = u_type;
       req_handle->bind_value[index].size = a_type;
       req_handle->bind_value[index].value = value;

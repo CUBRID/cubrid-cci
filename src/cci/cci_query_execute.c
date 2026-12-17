@@ -531,6 +531,24 @@ qe_prepare (T_REQ_HANDLE * req_handle, T_CON_HANDLE * con_handle, const char *sq
   return CCI_ER_NO_ERROR;
 }
 
+/* free what is bound at index (0-based), before another value takes its place */
+void
+qe_bind_value_clear (T_REQ_HANDLE * req_handle, int index)
+{
+  T_BIND_VALUE *bound = &req_handle->bind_value[index];
+
+  if (bound->flag == BIND_PTR_DYNAMIC)
+    {
+      if (bound->size < 0)
+	{
+	  /* an internal LOB's content (qe_bind_internal_lob_content) */
+	  req_handle->lob_content_bytes += bound->size;
+	}
+      FREE_MEM (bound->value);
+      memset (bound, 0, sizeof (T_BIND_VALUE));
+    }
+}
+
 int
 qe_bind_param (T_REQ_HANDLE * req_handle, int index, T_CCI_A_TYPE a_type, void *value, int length, T_CCI_U_TYPE u_type,
 	       char flag)
@@ -546,16 +564,7 @@ qe_bind_param (T_REQ_HANDLE * req_handle, int index, T_CCI_A_TYPE a_type, void *
       return CCI_ER_BIND_INDEX;
     }
 
-  if (req_handle->bind_value[index].flag == BIND_PTR_DYNAMIC)
-    {
-      if (req_handle->bind_value[index].size < 0)
-	{
-	  /* an internal LOB's content (qe_bind_internal_lob_content) */
-	  req_handle->lob_content_bytes += req_handle->bind_value[index].size;
-	}
-      FREE_MEM (req_handle->bind_value[index].value);
-      memset (&(req_handle->bind_value[index]), 0, sizeof (T_BIND_VALUE));
-    }
+  qe_bind_value_clear (req_handle, index);
 
   req_handle->bind_mode[index] = CCI_PARAM_MODE_IN;
 
