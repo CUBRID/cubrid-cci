@@ -7878,7 +7878,8 @@ internal_lob_bind_upload (T_CON_HANDLE * con_handle, T_REQ_HANDLE * req_handle, 
     }
 
   reset_error_buffer (&con_handle->err_buf);
-  if (lob->length <= INTERNAL_LOB_NO_STREAM_MAX)
+  if (lob->length <= INTERNAL_LOB_NO_STREAM_MAX
+      && req_handle->lob_content_bytes + lob->length <= INTERNAL_LOB_BIND_MAX_BYTES)
     {
       return internal_lob_bind_content (con_handle, req_handle, index, lob_type, lob);
     }

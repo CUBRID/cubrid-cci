@@ -72,6 +72,8 @@ typedef struct
 #define INTERNAL_LOB_NO_STREAM_MAX (64 * 1024)
 #define INTERNAL_LOB_READ_MAX_COUNT 1024
 #define INTERNAL_LOB_READ_MAX_BYTES (1024 * 1024)
+/* the content one statement binds; a value past it is uploaded, so many small ones do not make one huge request */
+#define INTERNAL_LOB_BIND_MAX_BYTES (16 * 1024 * 1024)
 
 typedef struct
 {

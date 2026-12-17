@@ -548,6 +548,11 @@ qe_bind_param (T_REQ_HANDLE * req_handle, int index, T_CCI_A_TYPE a_type, void *
 
   if (req_handle->bind_value[index].flag == BIND_PTR_DYNAMIC)
     {
+      if (req_handle->bind_value[index].size < 0)
+	{
+	  /* an internal LOB's content (qe_bind_internal_lob_content) */
+	  req_handle->lob_content_bytes += req_handle->bind_value[index].size;
+	}
       FREE_MEM (req_handle->bind_value[index].value);
       memset (&(req_handle->bind_value[index]), 0, sizeof (T_BIND_VALUE));
     }
@@ -1100,6 +1105,7 @@ qe_bind_value_free (T_REQ_HANDLE * req_handle)
 	  req_handle->bind_value[i].flag = BIND_PTR_STATIC;
 	}
     }
+  req_handle->lob_content_bytes = 0;
 }
 
 int
@@ -6991,10 +6997,11 @@ bind_value_to_net_buf (T_NET_BUF * net_buf, T_CCI_U_TYPE u_type, void *value, in
       return CCI_ER_NOT_SUPPORTED_PROTOCOL;
     }
   if ((u_type == CCI_U_TYPE_BLOB || u_type == CCI_U_TYPE_CLOB || u_type == CCI_U_TYPE_BFILE
-       || u_type == CCI_U_TYPE_CFILE) && value != NULL && hm_broker_support_internal_lob (con_handle)
+       || u_type == CCI_U_TYPE_CFILE) && value != NULL && size >= 0 && hm_broker_support_internal_lob (con_handle)
       && (((T_LOB *) value)->type == CCI_U_TYPE_BLOB || ((T_LOB *) value)->type == CCI_U_TYPE_CLOB))
     {
-      /* an external-file LOB made through an older broker: its handle carries that server's DB type */
+      /* an external-file LOB (a content has a negative size) made through an older broker: its handle carries that
+       * server's DB type */
       net_buf->err_code = CCI_ER_INVALID_LOB_HANDLE;
       return CCI_ER_INVALID_LOB_HANDLE;
     }
@@ -7928,6 +7935,8 @@ qe_internal_lob_read_batch (T_CON_HANDLE * con_handle, T_INTERNAL_LOB_BATCH * ba
 	  err_code = qe_stream_bad_reply (con_handle);
 	  break;
 	}
+      /* kept from a request that failed partway */
+      FREE_MEM (value->content);
       value->content = (char *) MALLOC (size > 0 ? size : 1);
       if (value->content == NULL)
 	{
@@ -8468,6 +8477,7 @@ qe_bind_internal_lob_content (T_CON_HANDLE * con_handle, T_REQ_HANDLE * req_hand
   req_handle->bind_value[index - 1].u_type = lob_type;
   req_handle->bind_value[index - 1].value = copy;
   req_handle->bind_value[index - 1].size = -(size + 1);
+  req_handle->lob_content_bytes += size + 1;
   req_handle->bind_value[index - 1].flag = BIND_PTR_DYNAMIC;
   return CCI_ER_NO_ERROR;
 }
