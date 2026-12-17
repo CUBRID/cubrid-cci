@@ -67,6 +67,34 @@ typedef struct
   char *handle;
 } T_LOB;
 
+/* An internal LOB of at most this many bytes is read whole and bound by its content, with no stream: the server's
+ * INTERNAL_LOB_NO_STREAM_MAX.  The other two are what one CAS_FC_INTERNAL_LOB_READ takes. */
+#define INTERNAL_LOB_NO_STREAM_MAX (64 * 1024)
+#define INTERNAL_LOB_READ_MAX_COUNT 1024
+#define INTERNAL_LOB_READ_MAX_BYTES (1024 * 1024)
+
+typedef struct
+{
+  const char *fetched;		/* its column in the fetch buffer; compared only while the buffer lives */
+  char *locator;
+  int locator_len;
+  int length;			/* bytes */
+  char *content;		/* given by the server and not taken by a handle yet */
+} T_INTERNAL_LOB_BATCH_VALUE;
+
+/* Small values next to each other in one fetch, read in one request when the first of them is. The statement and the
+ * handles made from the values share it. */
+typedef struct t_internal_lob_batch T_INTERNAL_LOB_BATCH;
+struct t_internal_lob_batch
+{
+  T_MUTEX mutex;
+  volatile int ref_count;
+  bool asked;
+  int count;
+  int bytes;
+  T_INTERNAL_LOB_BATCH_VALUE values[INTERNAL_LOB_READ_MAX_COUNT];
+};
+
 /* the value an internal LOB handle (T_INTERNAL_LOB_HANDLE) holds */
 typedef enum
 {
@@ -87,6 +115,9 @@ typedef struct
   int bytes_size;		/* HELD: allocated; INLINE, REF: used */
   int spill_fd;			/* HELD past INTERNAL_LOB_MEM_MAX: the whole content in an unlinked temp file; else -1 */
   int read_con_id;		/* REF: the connection that read it last, 0 if none */
+  T_INTERNAL_LOB_BATCH *batch;	/* REF, small: what reads it, NULL once it did */
+  int batch_index;
+  char *content;		/* REF, small: the whole content once read */
 } T_INTERNAL_LOB_HANDLE;
 
 #define INTERNAL_LOB_MEM_MAX (1024 * 1024)
@@ -109,6 +140,9 @@ extern int t_internal_lob_from_fetch (T_CCI_U_TYPE type, T_CCI_INTERNAL_LOB * fe
 extern int t_internal_lob_write (T_INTERNAL_LOB_HANDLE * lob, INT64 pos, int length, const char *buf);
 extern int t_internal_lob_read (T_INTERNAL_LOB_HANDLE * lob, INT64 pos, int length, char *buf);
 extern void t_internal_lob_free (T_INTERNAL_LOB_HANDLE * lob);
+extern T_INTERNAL_LOB_BATCH *t_internal_lob_batch_new (void);
+extern bool t_internal_lob_batch_add (T_INTERNAL_LOB_BATCH * batch, const char *fetched, T_CCI_INTERNAL_LOB * lob);
+extern void t_internal_lob_batch_release (T_INTERNAL_LOB_BATCH * batch);
 
 /************************************************************************
  * EXPORTED VARIABLES							*

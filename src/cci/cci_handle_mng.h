@@ -173,6 +173,7 @@ typedef struct
   int fetched_tuple_end;
   int cur_fetch_tuple_index;
   T_TUPLE_VALUE *tuple_value;
+  struct t_internal_lob_batch *lob_batch;	/* small LOBs of tuple_value, from the last one a handle was made of */
   T_VALUE_BUF conv_value_buffer;
   T_CCI_QUERY_RESULT *qr;
   int num_query_res;
@@ -334,6 +335,7 @@ typedef struct
   INT64 lob_read_owner;		/* the handle's id (T_INTERNAL_LOB_HANDLE), 0 if none */
   long long lob_read_handle;
   INT64 lob_read_pos;
+  bool no_internal_lob_read;	/* the CAS answered that it has no CAS_FC_INTERNAL_LOB_READ */
 
 } T_CON_HANDLE;
 

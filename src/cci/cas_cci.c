@@ -7795,6 +7795,57 @@ internal_lob_send (T_CON_HANDLE * con_handle, T_INTERNAL_LOB_HANDLE * lob)
   return error;
 }
 
+/* bind a small value by its content: it goes with the execute, as a string does */
+static int
+internal_lob_bind_content (T_CON_HANDLE * con_handle, T_REQ_HANDLE * req_handle, int index, T_CCI_U_TYPE lob_type,
+			   T_INTERNAL_LOB_HANDLE * lob)
+{
+  int size = (int) lob->length;
+  char *content = (lob->state == INTERNAL_LOB_REF) ? lob->content : lob->bytes;
+  char *read = NULL;
+  int error = CCI_ER_NO_ERROR;
+
+  if (content == NULL && size > 0)
+    {
+      /* a stored value copied to another row */
+      if (IS_OUT_TRAN_STATUS (con_handle))
+	{
+	  error = cas_connect (con_handle, &con_handle->err_buf);
+	}
+      if (error >= 0)
+	{
+	  error = qe_internal_lob_read (con_handle, lob, &con_handle->err_buf);
+	  content = lob->content;
+	}
+      if (error >= 0 && content == NULL)
+	{
+	  long long handle = 0;
+	  char reply_flags = 0;
+	  int nread = 0;
+
+	  content = read = (char *) MALLOC (size);
+	  if (read == NULL)
+	    {
+	      return CCI_ER_NO_MORE_MEMORY;
+	    }
+	  error = internal_lob_read_open (con_handle, lob, 0, read, size, &handle, &nread, &reply_flags);
+	  if (error >= 0 && nread != size)
+	    {
+	      error = CCI_ER_COMMUNICATION;
+	    }
+	}
+      if (error < 0)
+	{
+	  FREE_MEM (read);
+	  return error;
+	}
+    }
+
+  error = qe_bind_internal_lob_content (con_handle, req_handle, index, lob_type, content, size);
+  FREE_MEM (read);
+  return error;
+}
+
 /*
  * internal_lob_bind_upload () - Upload an internal LOB handle's value and bind it at index
  *   u_type: what the application bound it with; the handle decides BLOB or CLOB
@@ -7810,7 +7861,7 @@ internal_lob_bind_upload (T_CON_HANDLE * con_handle, T_REQ_HANDLE * req_handle, 
   long long logical_length = INTERNAL_LOB_LOGICAL_LENGTH (lob_type, lob->length);
   T_CCI_ERROR ignored;
   long long token = 0;
-  int error;
+  int error = CCI_ER_NO_ERROR;
 
   if (u_type != CCI_U_TYPE_BLOB && u_type != CCI_U_TYPE_CLOB && u_type != CCI_U_TYPE_BFILE
       && u_type != CCI_U_TYPE_CFILE)
@@ -7827,6 +7878,10 @@ internal_lob_bind_upload (T_CON_HANDLE * con_handle, T_REQ_HANDLE * req_handle, 
     }
 
   reset_error_buffer (&con_handle->err_buf);
+  if (lob->length <= INTERNAL_LOB_NO_STREAM_MAX)
+    {
+      return internal_lob_bind_content (con_handle, req_handle, index, lob_type, lob);
+    }
   internal_lob_upload_config (config, lob_type, lob->length, logical_length);
   error = qe_stream_init (con_handle, STREAM_KIND_INTERNAL_LOB, config, sizeof (config), 0, NULL, 0, NULL,
 			  &con_handle->err_buf);
@@ -7883,6 +7938,19 @@ internal_lob_read_ref (T_CON_HANDLE * con_handle, int mapped_conn_id, T_INTERNAL
   if (!hm_broker_support_internal_lob (con_handle))
     {
       return CCI_ER_NOT_SUPPORTED_PROTOCOL;
+    }
+  if (lob->content == NULL && lob->batch != NULL)
+    {
+      error = qe_internal_lob_read (con_handle, lob, &con_handle->err_buf);
+      if (error < 0)
+	{
+	  return error;
+	}
+    }
+  if (lob->content != NULL)
+    {
+      memcpy (buf, lob->content + pos, want);
+      return want;
     }
   lob->read_con_id = mapped_conn_id;
 

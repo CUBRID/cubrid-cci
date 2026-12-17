@@ -56,6 +56,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <pthread.h>
 #include <unistd.h>
 #endif
 
@@ -330,9 +331,73 @@ t_internal_lob_read (T_INTERNAL_LOB_HANDLE * lob, INT64 pos, int length, char *b
   return n;
 }
 
+T_INTERNAL_LOB_BATCH *
+t_internal_lob_batch_new (void)
+{
+  T_INTERNAL_LOB_BATCH *batch = (T_INTERNAL_LOB_BATCH *) MALLOC (sizeof (T_INTERNAL_LOB_BATCH));
+
+  if (batch != NULL)
+    {
+      batch->mutex = T_MUTEX ();
+      MUTEX_INIT (batch->mutex);
+      batch->ref_count = 1;
+      batch->asked = false;
+      batch->count = 0;
+      batch->bytes = 0;
+    }
+  return batch;
+}
+
+/* returns false when the value does not go with the batch: one request cannot take it too */
+bool
+t_internal_lob_batch_add (T_INTERNAL_LOB_BATCH * batch, const char *fetched, T_CCI_INTERNAL_LOB * lob)
+{
+  T_INTERNAL_LOB_BATCH_VALUE *value = &batch->values[batch->count];
+
+  if (batch->count >= INTERNAL_LOB_READ_MAX_COUNT || batch->bytes + lob->length > INTERNAL_LOB_READ_MAX_BYTES)
+    {
+      return false;
+    }
+  value->locator = (char *) MALLOC (lob->locator_size);
+  if (value->locator == NULL)
+    {
+      return false;
+    }
+  memcpy (value->locator, lob->locator, lob->locator_size);
+  value->locator_len = lob->locator_size;
+  value->fetched = fetched;
+  value->length = (int) lob->length;
+  value->content = NULL;
+  batch->bytes += value->length;
+  batch->count++;
+  return true;
+}
+
+void
+t_internal_lob_batch_release (T_INTERNAL_LOB_BATCH * batch)
+{
+  if (batch == NULL || ATOMIC_INC_32 (&batch->ref_count, -1) > 0)
+    {
+      return;
+    }
+  for (int i = 0; i < batch->count; i++)
+    {
+      FREE_MEM (batch->values[i].locator);
+      FREE_MEM (batch->values[i].content);
+    }
+#if defined(WINDOWS)
+  CloseHandle (batch->mutex);
+#else
+  pthread_mutex_destroy (&batch->mutex);
+#endif
+  FREE_MEM (batch);
+}
+
 void
 t_internal_lob_free (T_INTERNAL_LOB_HANDLE * lob)
 {
+  t_internal_lob_batch_release (lob->batch);
+  FREE_MEM (lob->content);
   if (lob->spill_fd >= 0)
     {
       close (lob->spill_fd);

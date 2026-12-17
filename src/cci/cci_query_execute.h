@@ -506,6 +506,9 @@ extern int qe_stream_init (T_CON_HANDLE * con_handle, int stream_kind, const cha
 extern int qe_stream_abort (T_CON_HANDLE * con_handle, T_CCI_ERROR * err_buf);
 extern int qe_stream_send_final (T_CON_HANDLE * con_handle, const char *data, int data_len, long long *count,
 				 T_CCI_ERROR * err_buf);
+extern int qe_internal_lob_read (T_CON_HANDLE * con_handle, T_INTERNAL_LOB_HANDLE * lob, T_CCI_ERROR * err_buf);
+extern int qe_bind_internal_lob_content (T_CON_HANDLE * con_handle, T_REQ_HANDLE * req_handle, int index,
+					 T_CCI_U_TYPE lob_type, const char *content, int size);
 extern int qe_stream_read_open (T_CON_HANDLE * con_handle, int stream_kind, const char *config, int config_len,
 				int first_max, char flags, long long *handle, char *buf, int *nread, char *reply_flags,
 				T_CCI_ERROR * err_buf);
