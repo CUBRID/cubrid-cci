@@ -1403,7 +1403,7 @@ cci_execute (int mapped_stmt_id, char flag, int max_col_size, T_CCI_ERROR * err_
     }
   set_start_time_for_query (con_handle, req_handle);
 
-  if (IS_BROKER_STMT_POOL (con_handle) && req_handle->valid == false)
+  if (req_handle->valid == false)
     {
       error =
 	qe_prepare (req_handle, con_handle, req_handle->sql_text, req_handle->prepare_flag, &(con_handle->err_buf), 1);
@@ -1757,7 +1757,7 @@ cci_execute_array (int mapped_stmt_id, T_CCI_QUERY_RESULT ** qr, T_CCI_ERROR * e
     }
   set_start_time_for_query (con_handle, req_handle);
 
-  if (IS_BROKER_STMT_POOL (con_handle) && req_handle->valid == false)
+  if (req_handle->valid == false)
     {
       error =
 	qe_prepare (req_handle, con_handle, req_handle->sql_text, req_handle->prepare_flag, &(con_handle->err_buf), 1);
@@ -5242,12 +5242,10 @@ cas_connect_with_ret (T_CON_HANDLE * con_handle, T_CCI_ERROR * err_buf, int *con
   error = cas_connect_internal (con_handle, err_buf, connect);
 
   /* req_handle_table should be managed by list too. */
-  if (((*connect) != 0) && IS_BROKER_STMT_POOL (con_handle))
-    {
-      hm_invalidate_all_req_handle (con_handle);
-    }
   if ((*connect) != 0)
     {
+      /* the server handles of the old connection are gone with it, whatever STATEMENT_POOLING is */
+      hm_invalidate_all_req_handle (con_handle);
       con_handle->no_backslash_escapes = CCI_NO_BACKSLASH_ESCAPES_NOT_SET;
       /* the downloads of the old CAS are gone with it */
       con_handle->lob_read_owner = 0;
