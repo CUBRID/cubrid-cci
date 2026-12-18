@@ -77,24 +77,26 @@ typedef struct
 
 typedef struct
 {
-  const char *fetched;		/* its column in the fetch buffer; compared only while the buffer lives */
-  char *locator;
+  char *locator;		/* NULL when the row's value is not a small one stored */
   int locator_len;
   int length;			/* bytes */
-  char *content;		/* given by the server and not taken by a handle yet */
+  bool asked;			/* a request asked for it */
+  int handles;			/* handles made of it that have not read it */
+  char *content;		/* given by the server and not taken by its handles yet */
 } T_INTERNAL_LOB_BATCH_VALUE;
 
-/* Small values next to each other in one fetch, read in one request when the first of them is. The statement and the
- * handles made from the values share it. */
+/* The small values of one column of one fetch, one per row. When a handle reads its value, the next ones of the
+ * column are asked for in the same request: as many as the application has been reading one after another, starting
+ * from the value alone. The statement and the handles made from the values share it; the values go with the fetch. */
 typedef struct t_internal_lob_batch T_INTERNAL_LOB_BATCH;
 struct t_internal_lob_batch
 {
   T_MUTEX mutex;
   volatile int ref_count;
-  bool asked;
-  int count;
-  int bytes;
-  T_INTERNAL_LOB_BATCH_VALUE values[INTERNAL_LOB_READ_MAX_COUNT];
+  int count;			/* rows; 0 once the fetch is gone */
+  int next;			/* the row of the value after those the last request asked for */
+  int window;			/* values the last request asked for */
+  T_INTERNAL_LOB_BATCH_VALUE *values;
 };
 
 /* the value an internal LOB handle (T_INTERNAL_LOB_HANDLE) holds */
@@ -118,7 +120,7 @@ typedef struct
   int spill_fd;			/* HELD past INTERNAL_LOB_MEM_MAX: the whole content in an unlinked temp file; else -1 */
   int read_con_id;		/* REF: the connection that read it last, 0 if none */
   T_INTERNAL_LOB_BATCH *batch;	/* REF, small: what reads it, NULL once it did */
-  int batch_index;
+  int batch_index;		/* its row in batch */
   char *content;		/* REF, small: the whole content once read */
 } T_INTERNAL_LOB_HANDLE;
 
@@ -142,8 +144,9 @@ extern int t_internal_lob_from_fetch (T_CCI_U_TYPE type, T_CCI_INTERNAL_LOB * fe
 extern int t_internal_lob_write (T_INTERNAL_LOB_HANDLE * lob, INT64 pos, int length, const char *buf);
 extern int t_internal_lob_read (T_INTERNAL_LOB_HANDLE * lob, INT64 pos, int length, char *buf);
 extern void t_internal_lob_free (T_INTERNAL_LOB_HANDLE * lob);
-extern T_INTERNAL_LOB_BATCH *t_internal_lob_batch_new (void);
-extern bool t_internal_lob_batch_add (T_INTERNAL_LOB_BATCH * batch, const char *fetched, T_CCI_INTERNAL_LOB * lob);
+extern T_INTERNAL_LOB_BATCH *t_internal_lob_batch_new (int count);
+extern bool t_internal_lob_batch_set (T_INTERNAL_LOB_BATCH * batch, int row, T_CCI_INTERNAL_LOB * lob);
+extern void t_internal_lob_batch_close (T_INTERNAL_LOB_BATCH * batch);
 extern void t_internal_lob_batch_release (T_INTERNAL_LOB_BATCH * batch);
 
 /************************************************************************

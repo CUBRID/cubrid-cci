@@ -174,7 +174,8 @@ typedef struct
   int fetched_tuple_end;
   int cur_fetch_tuple_index;
   T_TUPLE_VALUE *tuple_value;
-  struct t_internal_lob_batch *lob_batch;	/* small LOBs of tuple_value, from the last one a handle was made of */
+  struct t_internal_lob_batch **lob_batches;	/* per column, the small LOBs of tuple_value; NULL until a handle is made */
+  int lob_batch_count;
   T_VALUE_BUF conv_value_buffer;
   T_CCI_QUERY_RESULT *qr;
   int num_query_res;

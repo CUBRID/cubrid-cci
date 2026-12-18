@@ -885,8 +885,12 @@ hm_req_handle_fetch_buf_free (T_REQ_HANDLE * req_handle)
       FREE_MEM (req_handle->tuple_value);
     }
   FREE_MEM (req_handle->msg_buf);
-  t_internal_lob_batch_release (req_handle->lob_batch);
-  req_handle->lob_batch = NULL;
+  for (i = 0; i < req_handle->lob_batch_count; i++)
+    {
+      t_internal_lob_batch_close (req_handle->lob_batches[i]);
+    }
+  FREE_MEM (req_handle->lob_batches);
+  req_handle->lob_batch_count = 0;
   req_handle->fetched_tuple_begin = req_handle->fetched_tuple_end = 0;
   req_handle->cur_fetch_tuple_index = -1;
   req_handle->is_fetch_completed = 0;

@@ -188,8 +188,7 @@ static int bind_value_to_net_buf (T_NET_BUF * net_buf, T_CCI_U_TYPE u_type, void
 				  bool set_default_value, bool typed_null, T_CON_HANDLE * con_handle);
 static int execute_array_info_decode (char *buf, int size, char flag, T_CCI_QUERY_RESULT ** qr, int *res_remain_size);
 static T_CCI_U_TYPE get_basic_utype (T_CCI_U_EXT_TYPE u_ext_type);
-static void internal_lob_join_batch (T_REQ_HANDLE * req_handle, T_CCI_INTERNAL_LOB * fetched,
-				     T_INTERNAL_LOB_HANDLE * lob);
+static void internal_lob_join_batch (T_REQ_HANDLE * req_handle, int col_no, T_INTERNAL_LOB_HANDLE * lob);
 static char qe_stream_read_flags (T_CON_HANDLE * con_handle, char flags);
 static bool is_byte_type (T_CCI_U_TYPE u_type);
 static int parameter_info_decode (char *buf, int size, int num_param, bool with_name, T_CCI_PARAM_INFO ** res_param);
@@ -1967,7 +1966,7 @@ qe_get_data (T_CON_HANDLE * con_handle, T_REQ_HANDLE * req_handle, int col_no, i
 	    }
 	  if (err_code >= 0 && fetched.locator != NULL && fetched.length <= INTERNAL_LOB_NO_STREAM_MAX)
 	    {
-	      internal_lob_join_batch (req_handle, &fetched, *(T_INTERNAL_LOB_HANDLE **) value);
+	      internal_lob_join_batch (req_handle, col_no, *(T_INTERNAL_LOB_HANDLE **) value);
 	    }
 	}
       else if (value_type == CCI_U_TYPE_BFILE || value_type == CCI_U_TYPE_CFILE)
@@ -7829,73 +7828,83 @@ qe_stream_bad_reply (T_CON_HANDLE * con_handle)
 }
 
 /*
- * internal_lob_fill_batch () - A batch of the small LOBs of the fetched rows from the cursor's on
- *   as many as one request takes; NULL on no memory: each value is then read with a stream
+ * internal_lob_fill_batch () - The small LOBs stored of one column of the fetched rows
+ *   return: NULL on no memory: each value is then read with a stream
  */
 static T_INTERNAL_LOB_BATCH *
-internal_lob_fill_batch (T_REQ_HANDLE * req_handle)
+internal_lob_fill_batch (T_REQ_HANDLE * req_handle, int col_no)
 {
-  T_INTERNAL_LOB_BATCH *batch = t_internal_lob_batch_new ();
   int num_tuple = req_handle->fetched_tuple_end - req_handle->fetched_tuple_begin + 1;
+  T_CCI_U_TYPE u_type = get_basic_utype (CCI_GET_RESULT_INFO_TYPE (req_handle->col_info, col_no));
+  T_INTERNAL_LOB_BATCH *batch = t_internal_lob_batch_new (num_tuple);
 
-  for (int i = req_handle->cur_fetch_tuple_index; batch != NULL && i < num_tuple; i++)
+  for (int i = 0; batch != NULL && (u_type == CCI_U_TYPE_BLOB || u_type == CCI_U_TYPE_CLOB) && i < num_tuple; i++)
     {
-      for (int j = 0; j < req_handle->num_col_info; j++)
-	{
-	  T_CCI_U_TYPE u_type = get_basic_utype (CCI_GET_RESULT_INFO_TYPE (req_handle->col_info, j + 1));
-	  char *col_p = req_handle->tuple_value[i].column_ptr[j];
-	  T_CCI_INTERNAL_LOB lob;
-	  int size;
+      char *col_p = req_handle->tuple_value[i].column_ptr[col_no - 1];
+      T_CCI_INTERNAL_LOB lob;
+      int size;
 
-	  if ((u_type != CCI_U_TYPE_BLOB && u_type != CCI_U_TYPE_CLOB) || col_p == NULL)
-	    {
-	      continue;
-	    }
-	  NET_STR_TO_INT (size, col_p);
-	  if (size > 0 && qe_get_data_internal_lob (u_type, col_p + NET_SIZE_INT, size, &lob) >= 0
-	      && lob.locator != NULL && lob.length <= INTERNAL_LOB_NO_STREAM_MAX
-	      && !t_internal_lob_batch_add (batch, lob.locator, &lob))
-	    {
-	      return batch;
-	    }
+      if (col_p == NULL)
+	{
+	  continue;
+	}
+      NET_STR_TO_INT (size, col_p);
+      if (size > 0 && qe_get_data_internal_lob (u_type, col_p + NET_SIZE_INT, size, &lob) >= 0
+	  && lob.locator != NULL && lob.length <= INTERNAL_LOB_NO_STREAM_MAX)
+	{
+	  (void) t_internal_lob_batch_set (batch, i, &lob);
 	}
     }
   return batch;
 }
 
-/* have the value read in one request with the small ones fetched after it */
+/* have the value of the cursor's row read in one request with the next small ones of its column */
 static void
-internal_lob_join_batch (T_REQ_HANDLE * req_handle, T_CCI_INTERNAL_LOB * fetched, T_INTERNAL_LOB_HANDLE * lob)
+internal_lob_join_batch (T_REQ_HANDLE * req_handle, int col_no, T_INTERNAL_LOB_HANDLE * lob)
 {
-  if (req_handle->stmt_type == CUBRID_STMT_CALL_SP)
+  int row = req_handle->cur_fetch_tuple_index;
+  T_INTERNAL_LOB_BATCH *batch;
+
+  if (req_handle->stmt_type == CUBRID_STMT_CALL_SP || col_no <= 0 || col_no > req_handle->num_col_info)
     {
       return;
     }
-  for (int pass = 0; pass < 2; pass++)
+  if (req_handle->lob_batches == NULL)
     {
-      T_INTERNAL_LOB_BATCH *batch = req_handle->lob_batch;
-
-      for (int i = 0; batch != NULL && i < batch->count; i++)
+      req_handle->lob_batches =
+	(T_INTERNAL_LOB_BATCH **) MALLOC (sizeof (T_INTERNAL_LOB_BATCH *) * req_handle->num_col_info);
+      if (req_handle->lob_batches == NULL)
 	{
-	  if (batch->values[i].fetched == fetched->locator)
-	    {
-	      ATOMIC_INC_32 (&batch->ref_count, 1);
-	      lob->batch = batch;
-	      lob->batch_index = i;
-	      return;
-	    }
+	  return;
 	}
-      if (pass == 0)
-	{
-	  t_internal_lob_batch_release (batch);
-	  req_handle->lob_batch = internal_lob_fill_batch (req_handle);
-	}
+      memset (req_handle->lob_batches, 0, sizeof (T_INTERNAL_LOB_BATCH *) * req_handle->num_col_info);
+      req_handle->lob_batch_count = req_handle->num_col_info;
     }
+  if (req_handle->lob_batches[col_no - 1] == NULL)
+    {
+      req_handle->lob_batches[col_no - 1] = internal_lob_fill_batch (req_handle, col_no);
+    }
+  batch = req_handle->lob_batches[col_no - 1];
+  if (batch == NULL || row < 0 || row >= batch->count || batch->values[row].locator == NULL)
+    {
+      return;
+    }
+
+  MUTEX_LOCK (batch->mutex);
+  batch->values[row].handles++;
+  MUTEX_UNLOCK (batch->mutex);
+  ATOMIC_INC_32 (&batch->ref_count, 1);
+  lob->batch = batch;
+  lob->batch_index = row;
 }
 
-/* one CAS_FC_INTERNAL_LOB_READ for every value of the batch */
+/*
+ * qe_internal_lob_read_batch () - One CAS_FC_INTERNAL_LOB_READ for the value of row and the next small ones of the
+ *   column not asked for yet: twice as many as the last request when the application reads on from where that one
+ *   ended, else the value alone.  Reading all of them takes few requests; reading a few brings few values not read.
+ */
 static int
-qe_internal_lob_read_batch (T_CON_HANDLE * con_handle, T_INTERNAL_LOB_BATCH * batch, T_CCI_ERROR * err_buf)
+qe_internal_lob_read_batch (T_CON_HANDLE * con_handle, T_INTERNAL_LOB_BATCH * batch, int row, T_CCI_ERROR * err_buf)
 {
   T_NET_BUF net_buf;
   char func_code = CAS_FC_INTERNAL_LOB_READ;
@@ -7903,14 +7912,39 @@ qe_internal_lob_read_batch (T_CON_HANDLE * con_handle, T_INTERNAL_LOB_BATCH * ba
   char *result_msg = NULL;
   int result_msg_size = 0;
   char *ptr, *end;
+  int asked = 0, bytes = 0, last = row;
   int err_code;
+
+  batch->window = (row == batch->next) ? MIN (batch->window * 2, INTERNAL_LOB_READ_MAX_COUNT) : 1;
 
   net_buf_init (&net_buf);
   net_buf_cp_str (&net_buf, &func_code, 1);
   ADD_ARG_BYTES (&net_buf, &flags, 1);
-  for (int i = 0; i < batch->count; i++)
+  for (int i = row; i < batch->count && asked < batch->window; i++)
     {
-      ADD_ARG_BYTES (&net_buf, batch->values[i].locator, batch->values[i].locator_len);
+      T_INTERNAL_LOB_BATCH_VALUE *value = &batch->values[i];
+
+      if (i > row && (value->locator == NULL || value->asked))
+	{
+	  if (value->locator == NULL)
+	    {
+	      /* NULL, big or not stored: not this column's request */
+	      continue;
+	    }
+	  break;
+	}
+      if (i > row && bytes + value->length > INTERNAL_LOB_READ_MAX_BYTES)
+	{
+	  break;
+	}
+      ADD_ARG_BYTES (&net_buf, value->locator, value->locator_len);
+      bytes += value->length;
+      asked++;
+      last = i;
+    }
+  for (batch->next = last + 1; batch->next < batch->count && batch->values[batch->next].locator == NULL; batch->next++)
+    {
+      ;
     }
 
   err_code = qe_stream_request (con_handle, &net_buf, &result_msg, &result_msg_size, err_buf);
@@ -7922,11 +7956,16 @@ qe_internal_lob_read_batch (T_CON_HANDLE * con_handle, T_INTERNAL_LOB_BATCH * ba
 
   ptr = result_msg + NET_SIZE_INT;
   end = result_msg + result_msg_size;
-  for (int i = 0; i < batch->count && err_code >= 0; i++)
+  for (int i = row; i <= last && err_code >= 0; i++)
     {
       T_INTERNAL_LOB_BATCH_VALUE *value = &batch->values[i];
       int size;
 
+      if (value->locator == NULL || (i > row && value->asked))
+	{
+	  continue;
+	}
+      value->asked = true;
       if (end - ptr < NET_SIZE_INT)
 	{
 	  err_code = qe_stream_bad_reply (con_handle);
@@ -7961,7 +8000,8 @@ qe_internal_lob_read_batch (T_CON_HANDLE * con_handle, T_INTERNAL_LOB_BATCH * ba
 
 /*
  * qe_internal_lob_read () - Get the whole content of a small REF value into lob->content
- *   return: an error of the request; none when the server did not give the value, which is then read with a stream
+ *   return: an error of the request; none when the server did not give the value, or the fetch it came in is gone:
+ *           it is then read with a stream
  */
 int
 qe_internal_lob_read (T_CON_HANDLE * con_handle, T_INTERNAL_LOB_HANDLE * lob, T_CCI_ERROR * err_buf)
@@ -7975,22 +8015,42 @@ qe_internal_lob_read (T_CON_HANDLE * con_handle, T_INTERNAL_LOB_HANDLE * lob, T_
     }
 
   MUTEX_LOCK (batch->mutex);
-  if (!batch->asked && !con_handle->no_internal_lob_read)
+  if (lob->batch_index < batch->count)
     {
-      err_code = qe_internal_lob_read_batch (con_handle, batch, err_buf);
-      if (err_code == CAS_ER_NOT_IMPLEMENTED || (err_code < 0 && err_buf->err_code == CAS_ER_NOT_IMPLEMENTED))
+      T_INTERNAL_LOB_BATCH_VALUE *value = &batch->values[lob->batch_index];
+
+      if (value->content == NULL && !con_handle->no_internal_lob_read)
 	{
-	  con_handle->no_internal_lob_read = true;
-	  err_buf->err_code = CCI_ER_NO_ERROR;
-	  err_buf->err_msg[0] = '\0';
-	  err_code = CCI_ER_NO_ERROR;
+	  err_code = qe_internal_lob_read_batch (con_handle, batch, lob->batch_index, err_buf);
+	  if (err_code == CAS_ER_NOT_IMPLEMENTED || (err_code < 0 && err_buf->err_code == CAS_ER_NOT_IMPLEMENTED))
+	    {
+	      con_handle->no_internal_lob_read = true;
+	      err_buf->err_code = CCI_ER_NO_ERROR;
+	      err_buf->err_msg[0] = '\0';
+	      err_code = CCI_ER_NO_ERROR;
+	    }
 	}
-      batch->asked = (err_code >= 0);
-    }
-  if (err_code >= 0)
-    {
-      lob->content = batch->values[lob->batch_index].content;
-      batch->values[lob->batch_index].content = NULL;
+      if (err_code >= 0 && value->content != NULL)
+	{
+	  if (value->handles > 1)
+	    {
+	      /* another handle of the value reads it too; no memory leaves this one to a stream */
+	      lob->content = (char *) MALLOC (value->length > 0 ? value->length : 1);
+	      if (lob->content != NULL)
+		{
+		  memcpy (lob->content, value->content, value->length);
+		}
+	    }
+	  else
+	    {
+	      lob->content = value->content;
+	      value->content = NULL;
+	    }
+	}
+      if (err_code >= 0)
+	{
+	  value->handles--;
+	}
     }
   MUTEX_UNLOCK (batch->mutex);
 
