@@ -56,6 +56,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <pthread.h>
 #include <unistd.h>
 #endif
 
@@ -330,9 +331,107 @@ t_internal_lob_read (T_INTERNAL_LOB_HANDLE * lob, INT64 pos, int length, char *b
   return n;
 }
 
+T_INTERNAL_LOB_BATCH *
+t_internal_lob_batch_new (int count)
+{
+  T_INTERNAL_LOB_BATCH *batch = (T_INTERNAL_LOB_BATCH *) MALLOC (sizeof (T_INTERNAL_LOB_BATCH));
+
+  if (batch == NULL)
+    {
+      return NULL;
+    }
+  batch->values = (T_INTERNAL_LOB_BATCH_VALUE *) MALLOC (sizeof (T_INTERNAL_LOB_BATCH_VALUE) * (count > 0 ? count : 1));
+  if (batch->values == NULL)
+    {
+      FREE_MEM (batch);
+      return NULL;
+    }
+  memset (batch->values, 0, sizeof (T_INTERNAL_LOB_BATCH_VALUE) * (count > 0 ? count : 1));
+  batch->mutex = T_MUTEX ();
+  MUTEX_INIT (batch->mutex);
+  batch->ref_count = 1;
+  batch->count = count;
+  batch->next = -1;
+  batch->window = 0;
+  return batch;
+}
+
+/* the row's value is a small one stored: false on no memory, when it is then read with a stream */
+bool
+t_internal_lob_batch_set (T_INTERNAL_LOB_BATCH * batch, int row, T_CCI_INTERNAL_LOB * lob)
+{
+  T_INTERNAL_LOB_BATCH_VALUE *value = &batch->values[row];
+
+  value->locator = (char *) MALLOC (lob->locator_size);
+  if (value->locator == NULL)
+    {
+      return false;
+    }
+  memcpy (value->locator, lob->locator, lob->locator_size);
+  value->locator_len = lob->locator_size;
+  value->length = (int) lob->length;
+  return true;
+}
+
+static void
+internal_lob_batch_free_values (T_INTERNAL_LOB_BATCH * batch)
+{
+  for (int i = 0; i < batch->count; i++)
+    {
+      FREE_MEM (batch->values[i].locator);
+      FREE_MEM (batch->values[i].content);
+    }
+  FREE_MEM (batch->values);
+  batch->count = 0;
+}
+
+/* the fetch is gone: what it brought goes with it, and a handle not read yet reads its value with a stream */
+void
+t_internal_lob_batch_close (T_INTERNAL_LOB_BATCH * batch)
+{
+  if (batch == NULL)
+    {
+      return;
+    }
+  MUTEX_LOCK (batch->mutex);
+  internal_lob_batch_free_values (batch);
+  MUTEX_UNLOCK (batch->mutex);
+  t_internal_lob_batch_release (batch);
+}
+
+void
+t_internal_lob_batch_release (T_INTERNAL_LOB_BATCH * batch)
+{
+  if (batch == NULL || ATOMIC_INC_32 (&batch->ref_count, -1) > 0)
+    {
+      return;
+    }
+  internal_lob_batch_free_values (batch);
+#if defined(WINDOWS)
+  CloseHandle (batch->mutex);
+#else
+  pthread_mutex_destroy (&batch->mutex);
+#endif
+  FREE_MEM (batch);
+}
+
 void
 t_internal_lob_free (T_INTERNAL_LOB_HANDLE * lob)
 {
+  T_INTERNAL_LOB_BATCH *batch = lob->batch;
+
+  if (batch != NULL)
+    {
+      /* freed before it read its value */
+      MUTEX_LOCK (batch->mutex);
+      if (lob->batch_index < batch->count)
+	{
+	  batch->values[lob->batch_index].handles--;
+	}
+      MUTEX_UNLOCK (batch->mutex);
+      t_internal_lob_batch_release (batch);
+    }
+  FREE_MEM (lob->content);
   if (lob->spill_fd >= 0)
     {
       close (lob->spill_fd);

@@ -160,6 +160,7 @@ typedef struct
   T_CCI_CUBRID_STMT first_stmt_type;
   int num_bind;
   T_BIND_VALUE *bind_value;
+  INT64 lob_content_bytes;	/* of the internal LOBs bind_value holds by content */
   long long *unsent_uploads;	/* per bind, an upload token bound by cci_bind_internal_lob_upload no execute sent */
   long long *bound_uploads;	/* per bind, the upload token bound there, executed or not */
   char *bind_mode;
@@ -173,6 +174,8 @@ typedef struct
   int fetched_tuple_end;
   int cur_fetch_tuple_index;
   T_TUPLE_VALUE *tuple_value;
+  struct t_internal_lob_batch **lob_batches;	/* per column, the small LOBs of tuple_value; NULL until a handle is made */
+  int lob_batch_count;
   T_VALUE_BUF conv_value_buffer;
   T_CCI_QUERY_RESULT *qr;
   int num_query_res;
@@ -334,6 +337,7 @@ typedef struct
   INT64 lob_read_owner;		/* the handle's id (T_INTERNAL_LOB_HANDLE), 0 if none */
   long long lob_read_handle;
   INT64 lob_read_pos;
+  bool no_internal_lob_read;	/* the CAS answered that it has no CAS_FC_INTERNAL_LOB_READ */
 
 } T_CON_HANDLE;
 
