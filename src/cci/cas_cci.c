@@ -7861,6 +7861,8 @@ internal_lob_bind_upload (T_CON_HANDLE * con_handle, T_REQ_HANDLE * req_handle, 
   T_CCI_U_TYPE lob_type = INTERNAL_LOB_TYPE (lob);
   long long logical_length = INTERNAL_LOB_LOGICAL_LENGTH (lob_type, lob->length);
   T_CCI_ERROR ignored;
+  T_BIND_VALUE *bound;
+  INT64 replaced;
   long long token = 0;
   int error = CCI_ER_NO_ERROR;
 
@@ -7879,8 +7881,11 @@ internal_lob_bind_upload (T_CON_HANDLE * con_handle, T_REQ_HANDLE * req_handle, 
     }
 
   reset_error_buffer (&con_handle->err_buf);
+  /* the content bound at index now is let go for this one */
+  bound = &req_handle->bind_value[index - 1];
+  replaced = (bound->flag == BIND_PTR_DYNAMIC && bound->size < 0) ? -bound->size : 0;
   if (lob->length <= INTERNAL_LOB_NO_STREAM_MAX
-      && req_handle->lob_content_bytes + lob->length <= INTERNAL_LOB_BIND_MAX_BYTES)
+      && req_handle->lob_content_bytes - replaced + lob->length <= INTERNAL_LOB_BIND_MAX_BYTES)
     {
       return internal_lob_bind_content (con_handle, req_handle, index, lob_type, lob);
     }
