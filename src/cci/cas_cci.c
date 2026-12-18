@@ -102,6 +102,10 @@ int wsa_initialize ();
 
 #define IS_BROKER_STMT_POOL(c) \
   ((c)->broker_info[BROKER_INFO_STATEMENT_POOLING] == CAS_STATEMENT_POOLING_ON)
+/* the statement pool is keyed by the SQL text only, and a CCI_PREPARE_INCLUDE_INVISIBLE prepare of a text has another
+ * column list than a plain prepare of it, so a statement prepared with that flag stays out of the pool */
+#define USES_STMT_POOL(c, prepare_flag) \
+  (DOES_CONNECTION_HAVE_STMT_POOL (c) && ((prepare_flag) & CCI_PREPARE_INCLUDE_INVISIBLE) == 0)
 #define IS_OUT_TRAN(c) ((c)->con_status == CCI_CON_STATUS_OUT_TRAN)
 #define IS_IN_TRAN(c) ((c)->con_status == CCI_CON_STATUS_IN_TRAN)
 #define IS_FORCE_FAILBACK(c) ((c)->force_failback == 1)
@@ -916,7 +920,7 @@ cci_prepare (int mapped_conn_id, const char *sql_stmt, char flag, T_CCI_ERROR * 
       CCI_LOGF_DEBUG (con_handle->logger, "FLAG[%d],SQL[%s]", flag, sql_stmt);
     }
 
-  if (DOES_CONNECTION_HAVE_STMT_POOL (con_handle))
+  if (USES_STMT_POOL (con_handle, flag))
     {
       statement_id = hm_req_get_from_pool (con_handle, &req_handle, sql_stmt);
       if (statement_id != CCI_ER_REQ_HANDLE)
@@ -964,7 +968,7 @@ cci_prepare (int mapped_conn_id, const char *sql_stmt, char flag, T_CCI_ERROR * 
       goto prepare_error;
     }
 
-  if (DOES_CONNECTION_HAVE_STMT_POOL (con_handle))
+  if (USES_STMT_POOL (con_handle, flag))
     {
       /* add new allocated req_handle to use list */
       hm_pool_add_statement_to_use (con_handle, statement_id);
@@ -2261,12 +2265,12 @@ cci_close_req_handle (int mapped_stmt_id)
 
   /* with an upload open the CAS refuses the cursor close a holdable pooled statement sends, so the statement is closed
    * instead: its server handle, and the cursor with it, goes with the first PREPARE after the upload */
-  if (DOES_CONNECTION_HAVE_STMT_POOL (con_handle) && req_handle->sql_text != NULL
+  if (USES_STMT_POOL (con_handle, req_handle->prepare_flag) && req_handle->sql_text != NULL
       && hm_get_con_handle_holdable (con_handle) && hm_stream_upload_open (con_handle))
     {
       hm_pool_drop_statement_from_use (con_handle, req_handle);
     }
-  else if (DOES_CONNECTION_HAVE_STMT_POOL (con_handle) && req_handle->sql_text != NULL)
+  else if (USES_STMT_POOL (con_handle, req_handle->prepare_flag) && req_handle->sql_text != NULL)
     {
       qe_close_query_result (req_handle, con_handle);
 
