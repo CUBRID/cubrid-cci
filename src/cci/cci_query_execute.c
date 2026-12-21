@@ -7924,7 +7924,10 @@ qe_stream_abort (T_CON_HANDLE * con_handle, T_CCI_ERROR * err_buf)
   net_buf_cp_str (&net_buf, &func_code, 1);
 
   err_code = qe_stream_request (con_handle, &net_buf, NULL, NULL, err_buf);
-  /* the CAS rolls back for an abort that succeeds too */
+  /* An abort that succeeds may still roll back: when a download was closed while the upload was open, its auto-commit
+   * waits for the end of the upload, and the abort pays it as a rollback. The reply does not tell which, so it is taken
+   * as a rollback. When there was none, a statement is only prepared again on its next execute, and the CAS keeps its
+   * old server handle until the CAS frees it. */
   hm_follow_auto_end_tran (con_handle, true);
 
   return err_code;
