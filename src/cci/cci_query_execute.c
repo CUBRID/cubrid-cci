@@ -188,6 +188,8 @@ static int bind_value_to_net_buf (T_NET_BUF * net_buf, T_CCI_U_TYPE u_type, void
 				  bool set_default_value, bool typed_null, T_CON_HANDLE * con_handle);
 static int execute_array_info_decode (char *buf, int size, char flag, T_CCI_QUERY_RESULT ** qr, int *res_remain_size);
 static T_CCI_U_TYPE get_basic_utype (T_CCI_U_EXT_TYPE u_ext_type);
+static void internal_lob_join_batch (T_REQ_HANDLE * req_handle, int col_no, T_INTERNAL_LOB_HANDLE * lob);
+static char qe_stream_read_flags (T_CON_HANDLE * con_handle, char flags);
 static bool is_byte_type (T_CCI_U_TYPE u_type);
 static int parameter_info_decode (char *buf, int size, int num_param, bool with_name, T_CCI_PARAM_INFO ** res_param);
 static int decode_fetch_result (T_CON_HANDLE * con_handle, T_REQ_HANDLE * req_handle, char *result_msg_org,
@@ -528,6 +530,24 @@ qe_prepare (T_REQ_HANDLE * req_handle, T_CON_HANDLE * con_handle, const char *sq
   return CCI_ER_NO_ERROR;
 }
 
+/* free what is bound at index (0-based), before another value takes its place */
+void
+qe_bind_value_clear (T_REQ_HANDLE * req_handle, int index)
+{
+  T_BIND_VALUE *bound = &req_handle->bind_value[index];
+
+  if (bound->flag == BIND_PTR_DYNAMIC)
+    {
+      if (bound->size < 0)
+	{
+	  /* an internal LOB's content (qe_bind_internal_lob_content) */
+	  req_handle->lob_content_bytes += bound->size;
+	}
+      FREE_MEM (bound->value);
+      memset (bound, 0, sizeof (T_BIND_VALUE));
+    }
+}
+
 int
 qe_bind_param (T_REQ_HANDLE * req_handle, int index, T_CCI_A_TYPE a_type, void *value, int length, T_CCI_U_TYPE u_type,
 	       char flag)
@@ -543,11 +563,7 @@ qe_bind_param (T_REQ_HANDLE * req_handle, int index, T_CCI_A_TYPE a_type, void *
       return CCI_ER_BIND_INDEX;
     }
 
-  if (req_handle->bind_value[index].flag == BIND_PTR_DYNAMIC)
-    {
-      FREE_MEM (req_handle->bind_value[index].value);
-      memset (&(req_handle->bind_value[index]), 0, sizeof (T_BIND_VALUE));
-    }
+  qe_bind_value_clear (req_handle, index);
 
   req_handle->bind_mode[index] = CCI_PARAM_MODE_IN;
 
@@ -1097,6 +1113,7 @@ qe_bind_value_free (T_REQ_HANDLE * req_handle)
 	  req_handle->bind_value[i].flag = BIND_PTR_STATIC;
 	}
     }
+  req_handle->lob_content_bytes = 0;
 }
 
 int
@@ -1946,6 +1963,10 @@ qe_get_data (T_CON_HANDLE * con_handle, T_REQ_HANDLE * req_handle, int col_no, i
 	  if (err_code >= 0)
 	    {
 	      err_code = t_internal_lob_from_fetch (u_type, &fetched, (T_INTERNAL_LOB_HANDLE **) value);
+	    }
+	  if (err_code >= 0 && fetched.locator != NULL && fetched.length <= INTERNAL_LOB_NO_STREAM_MAX)
+	    {
+	      internal_lob_join_batch (req_handle, col_no, *(T_INTERNAL_LOB_HANDLE **) value);
 	    }
 	}
       else if (value_type == CCI_U_TYPE_BFILE || value_type == CCI_U_TYPE_CFILE)
@@ -6984,10 +7005,11 @@ bind_value_to_net_buf (T_NET_BUF * net_buf, T_CCI_U_TYPE u_type, void *value, in
       return CCI_ER_NOT_SUPPORTED_PROTOCOL;
     }
   if ((u_type == CCI_U_TYPE_BLOB || u_type == CCI_U_TYPE_CLOB || u_type == CCI_U_TYPE_BFILE
-       || u_type == CCI_U_TYPE_CFILE) && value != NULL && hm_broker_support_internal_lob (con_handle)
+       || u_type == CCI_U_TYPE_CFILE) && value != NULL && size >= 0 && hm_broker_support_internal_lob (con_handle)
       && (((T_LOB *) value)->type == CCI_U_TYPE_BLOB || ((T_LOB *) value)->type == CCI_U_TYPE_CLOB))
     {
-      /* an external-file LOB made through an older broker: its handle carries that server's DB type */
+      /* an external-file LOB (a content has a negative size) made through an older broker: its handle carries that
+       * server's DB type */
       net_buf->err_code = CCI_ER_INVALID_LOB_HANDLE;
       return CCI_ER_INVALID_LOB_HANDLE;
     }
@@ -7170,10 +7192,15 @@ bind_value_to_net_buf (T_NET_BUF * net_buf, T_CCI_U_TYPE u_type, void *value, in
     case CCI_U_TYPE_CLOB:
     case CCI_U_TYPE_BFILE:
     case CCI_U_TYPE_CFILE:
-      /* a value is an external-file LOB (T_LOB): an internal LOB goes as an upload */
+      /* an external-file LOB (T_LOB), or a small internal LOB's content (qe_bind_internal_lob_content); a bigger
+       * internal LOB goes as an upload */
       if (value == NULL)
 	{
 	  ADD_ARG_BYTES (net_buf, NULL, 0);
+	}
+      else if (size < 0)
+	{
+	  ADD_ARG_BYTES (net_buf, value, -size);
 	}
       else
 	{
@@ -7800,6 +7827,241 @@ qe_stream_bad_reply (T_CON_HANDLE * con_handle)
   return CCI_ER_COMMUNICATION;
 }
 
+/*
+ * internal_lob_fill_batch () - The small LOBs stored of one column of the fetched rows
+ *   return: NULL on no memory: each value is then read with a stream
+ */
+static T_INTERNAL_LOB_BATCH *
+internal_lob_fill_batch (T_REQ_HANDLE * req_handle, int col_no)
+{
+  int num_tuple = req_handle->fetched_tuple_end - req_handle->fetched_tuple_begin + 1;
+  T_CCI_U_TYPE u_type = get_basic_utype (CCI_GET_RESULT_INFO_TYPE (req_handle->col_info, col_no));
+  T_INTERNAL_LOB_BATCH *batch = t_internal_lob_batch_new (num_tuple);
+
+  for (int i = 0; batch != NULL && (u_type == CCI_U_TYPE_BLOB || u_type == CCI_U_TYPE_CLOB) && i < num_tuple; i++)
+    {
+      char *col_p = req_handle->tuple_value[i].column_ptr[col_no - 1];
+      T_CCI_INTERNAL_LOB lob;
+      int size;
+
+      if (col_p == NULL)
+	{
+	  continue;
+	}
+      NET_STR_TO_INT (size, col_p);
+      if (size > 0 && qe_get_data_internal_lob (u_type, col_p + NET_SIZE_INT, size, &lob) >= 0
+	  && lob.locator != NULL && lob.length <= INTERNAL_LOB_NO_STREAM_MAX)
+	{
+	  (void) t_internal_lob_batch_set (batch, i, &lob);
+	}
+    }
+  return batch;
+}
+
+/* have the value of the cursor's row read in one request with the next small ones of its column */
+static void
+internal_lob_join_batch (T_REQ_HANDLE * req_handle, int col_no, T_INTERNAL_LOB_HANDLE * lob)
+{
+  int row = req_handle->cur_fetch_tuple_index;
+  T_INTERNAL_LOB_BATCH *batch;
+
+  if (req_handle->stmt_type == CUBRID_STMT_CALL_SP || col_no <= 0 || col_no > req_handle->num_col_info)
+    {
+      return;
+    }
+  if (req_handle->lob_batches == NULL)
+    {
+      req_handle->lob_batches =
+	(T_INTERNAL_LOB_BATCH **) MALLOC (sizeof (T_INTERNAL_LOB_BATCH *) * req_handle->num_col_info);
+      if (req_handle->lob_batches == NULL)
+	{
+	  return;
+	}
+      memset (req_handle->lob_batches, 0, sizeof (T_INTERNAL_LOB_BATCH *) * req_handle->num_col_info);
+      req_handle->lob_batch_count = req_handle->num_col_info;
+    }
+  if (req_handle->lob_batches[col_no - 1] == NULL)
+    {
+      req_handle->lob_batches[col_no - 1] = internal_lob_fill_batch (req_handle, col_no);
+    }
+  batch = req_handle->lob_batches[col_no - 1];
+  if (batch == NULL || row < 0 || row >= batch->count || batch->values[row].locator == NULL)
+    {
+      return;
+    }
+
+  MUTEX_LOCK (batch->mutex);
+  batch->values[row].handles++;
+  MUTEX_UNLOCK (batch->mutex);
+  ATOMIC_INC_32 (&batch->ref_count, 1);
+  lob->batch = batch;
+  lob->batch_index = row;
+}
+
+/*
+ * qe_internal_lob_read_batch () - One CAS_FC_INTERNAL_LOB_READ for the value of row and the next small ones of the
+ *   column not asked for yet: twice as many as the last request when the application reads on from where that one
+ *   ended, else the value alone.  Reading all of them takes few requests; reading a few brings few values not read.
+ */
+static int
+qe_internal_lob_read_batch (T_CON_HANDLE * con_handle, T_INTERNAL_LOB_BATCH * batch, int row, T_CCI_ERROR * err_buf)
+{
+  T_NET_BUF net_buf;
+  char func_code = CAS_FC_INTERNAL_LOB_READ;
+  char flags = qe_stream_read_flags (con_handle, 0);
+  char *result_msg = NULL;
+  int result_msg_size = 0;
+  char *ptr, *end;
+  int asked = 0, bytes = 0, last = row;
+  int err_code;
+
+  batch->window = (row == batch->next) ? MIN (batch->window * 2, INTERNAL_LOB_READ_MAX_COUNT) : 1;
+
+  net_buf_init (&net_buf);
+  net_buf_cp_str (&net_buf, &func_code, 1);
+  ADD_ARG_BYTES (&net_buf, &flags, 1);
+  for (int i = row; i < batch->count && asked < batch->window; i++)
+    {
+      T_INTERNAL_LOB_BATCH_VALUE *value = &batch->values[i];
+
+      if (i > row && (value->locator == NULL || value->asked))
+	{
+	  if (value->locator == NULL)
+	    {
+	      /* NULL, big or not stored: not this column's request */
+	      continue;
+	    }
+	  break;
+	}
+      if (i > row && bytes + value->length > INTERNAL_LOB_READ_MAX_BYTES)
+	{
+	  break;
+	}
+      ADD_ARG_BYTES (&net_buf, value->locator, value->locator_len);
+      bytes += value->length;
+      asked++;
+      last = i;
+    }
+  for (batch->next = last + 1; batch->next < batch->count && batch->values[batch->next].locator == NULL; batch->next++)
+    {
+      ;
+    }
+
+  err_code = qe_stream_request (con_handle, &net_buf, &result_msg, &result_msg_size, err_buf);
+  if (err_code < 0)
+    {
+      FREE_MEM (result_msg);
+      return err_code;
+    }
+
+  ptr = result_msg + NET_SIZE_INT;
+  end = result_msg + result_msg_size;
+  for (int i = row; i <= last && err_code >= 0; i++)
+    {
+      T_INTERNAL_LOB_BATCH_VALUE *value = &batch->values[i];
+      int size;
+
+      if (value->locator == NULL || (i > row && value->asked))
+	{
+	  continue;
+	}
+      value->asked = true;
+      if (end - ptr < NET_SIZE_INT)
+	{
+	  err_code = qe_stream_bad_reply (con_handle);
+	  break;
+	}
+      NET_STR_TO_INT (size, ptr);
+      ptr += NET_SIZE_INT;
+      if (size < 0)
+	{
+	  /* not given: the stream read that follows reports why */
+	  continue;
+	}
+      if (size != value->length || end - ptr < size)
+	{
+	  err_code = qe_stream_bad_reply (con_handle);
+	  break;
+	}
+      /* kept from a request that failed partway */
+      FREE_MEM (value->content);
+      value->content = (char *) MALLOC (size > 0 ? size : 1);
+      if (value->content == NULL)
+	{
+	  err_code = CCI_ER_NO_MORE_MEMORY;
+	  break;
+	}
+      memcpy (value->content, ptr, size);
+      ptr += size;
+    }
+  FREE_MEM (result_msg);
+  return err_code;
+}
+
+/*
+ * qe_internal_lob_read () - Get the whole content of a small REF value into lob->content
+ *   return: an error of the request; none when the server did not give the value, or the fetch it came in is gone:
+ *           it is then read with a stream
+ */
+int
+qe_internal_lob_read (T_CON_HANDLE * con_handle, T_INTERNAL_LOB_HANDLE * lob, T_CCI_ERROR * err_buf)
+{
+  T_INTERNAL_LOB_BATCH *batch = lob->batch;
+  int err_code = CCI_ER_NO_ERROR;
+
+  if (batch == NULL)
+    {
+      return CCI_ER_NO_ERROR;
+    }
+
+  MUTEX_LOCK (batch->mutex);
+  if (lob->batch_index < batch->count)
+    {
+      T_INTERNAL_LOB_BATCH_VALUE *value = &batch->values[lob->batch_index];
+
+      if (value->content == NULL && !con_handle->no_internal_lob_read)
+	{
+	  err_code = qe_internal_lob_read_batch (con_handle, batch, lob->batch_index, err_buf);
+	  if (err_code == CAS_ER_NOT_IMPLEMENTED || (err_code < 0 && err_buf->err_code == CAS_ER_NOT_IMPLEMENTED))
+	    {
+	      con_handle->no_internal_lob_read = true;
+	      err_buf->err_code = CCI_ER_NO_ERROR;
+	      err_buf->err_msg[0] = '\0';
+	      err_code = CCI_ER_NO_ERROR;
+	    }
+	}
+      if (err_code >= 0 && value->content != NULL)
+	{
+	  if (value->handles > 1)
+	    {
+	      /* another handle of the value reads it too; no memory leaves this one to a stream */
+	      lob->content = (char *) MALLOC (value->length > 0 ? value->length : 1);
+	      if (lob->content != NULL)
+		{
+		  memcpy (lob->content, value->content, value->length);
+		}
+	    }
+	  else
+	    {
+	      lob->content = value->content;
+	      value->content = NULL;
+	    }
+	}
+      if (err_code >= 0)
+	{
+	  value->handles--;
+	}
+    }
+  MUTEX_UNLOCK (batch->mutex);
+
+  if (err_code >= 0)
+    {
+      lob->batch = NULL;
+      t_internal_lob_batch_release (batch);
+    }
+  return err_code;
+}
+
 /* the 64-bit value a reply carries right after its result code */
 static int
 qe_stream_take_bigint (T_CON_HANDLE * con_handle, char *result_msg, int result_msg_size, INT64 * value)
@@ -8240,6 +8502,53 @@ qe_hold_shared_upload (T_CON_HANDLE * con_handle, T_REQ_HANDLE * req_handle, lon
 	    }
 	}
     }
+}
+
+/*
+ * qe_bind_internal_lob_content () - Bind a small internal LOB by its content at index (1-based)
+ *
+ * The value is the content and a NUL counted with it, as a string's is. Its size is kept negative: a positive one is an
+ * external-file LOB's (T_LOB), which a BLOB/CLOB for a broker before PROTOCOL_V13 is.
+ */
+int
+qe_bind_internal_lob_content (T_CON_HANDLE * con_handle, T_REQ_HANDLE * req_handle, int index, T_CCI_U_TYPE lob_type,
+			      const char *content, int size)
+{
+  T_CCI_BIT value;
+  char *copy;
+  int error;
+
+  if (index < 1 || index > req_handle->num_bind)
+    {
+      return CCI_ER_BIND_INDEX;
+    }
+  copy = (char *) MALLOC (size + 1);
+  if (copy == NULL)
+    {
+      return CCI_ER_NO_MORE_MEMORY;
+    }
+  if (size > 0)
+    {
+      memcpy (copy, content, size);
+    }
+  copy[size] = '\0';
+
+  qe_discard_unsent_uploads (con_handle, req_handle, index - 1);
+  /* frees what was bound there; the type is set below */
+  value.size = 0;
+  value.buf = copy;
+  error = qe_bind_param (req_handle, index, CCI_A_TYPE_BIT, &value, UNMEASURED_LENGTH, CCI_U_TYPE_NULL, 0);
+  if (error < 0)
+    {
+      FREE_MEM (copy);
+      return error;
+    }
+  req_handle->bind_value[index - 1].u_type = lob_type;
+  req_handle->bind_value[index - 1].value = copy;
+  req_handle->bind_value[index - 1].size = -(size + 1);
+  req_handle->lob_content_bytes += size + 1;
+  req_handle->bind_value[index - 1].flag = BIND_PTR_DYNAMIC;
+  return CCI_ER_NO_ERROR;
 }
 
 /* Bind the finished upload token at index (1-based); the binding owns it from now on (qe_discard_unsent_uploads) */

@@ -401,6 +401,7 @@ extern int qe_prepare_and_execute (T_REQ_HANDLE * req_handle, T_CON_HANDLE * con
 				   int max_col_size, T_CCI_ERROR * err_buf);
 
 extern void qe_bind_value_free (T_REQ_HANDLE * req_handle);
+extern void qe_bind_value_clear (T_REQ_HANDLE * req_handle, int index);
 extern int qe_bind_param (T_REQ_HANDLE * req_handle, int index, T_CCI_A_TYPE a_type, void *value, int length,
 			  T_CCI_U_TYPE u_type, char flag);
 extern int qe_execute (T_REQ_HANDLE * req_handle, T_CON_HANDLE * con_handle, char flag, int max_col_size,
@@ -506,6 +507,9 @@ extern int qe_stream_init (T_CON_HANDLE * con_handle, int stream_kind, const cha
 extern int qe_stream_abort (T_CON_HANDLE * con_handle, T_CCI_ERROR * err_buf);
 extern int qe_stream_send_final (T_CON_HANDLE * con_handle, const char *data, int data_len, long long *count,
 				 T_CCI_ERROR * err_buf);
+extern int qe_internal_lob_read (T_CON_HANDLE * con_handle, T_INTERNAL_LOB_HANDLE * lob, T_CCI_ERROR * err_buf);
+extern int qe_bind_internal_lob_content (T_CON_HANDLE * con_handle, T_REQ_HANDLE * req_handle, int index,
+					 T_CCI_U_TYPE lob_type, const char *content, int size);
 extern int qe_stream_read_open (T_CON_HANDLE * con_handle, int stream_kind, const char *config, int config_len,
 				int first_max, char flags, long long *handle, char *buf, int *nread, char *reply_flags,
 				T_CCI_ERROR * err_buf);
