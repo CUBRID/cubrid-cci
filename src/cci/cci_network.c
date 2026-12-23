@@ -782,6 +782,7 @@ net_recv_msg_timeout (T_CON_HANDLE * con_handle, char **msg, int *msg_size, T_CC
     {
       con_handle->con_status = CCI_CON_STATUS_OUT_TRAN;
       hm_stream_handle_clear (con_handle);
+      hm_follow_auto_end_tran (con_handle, false);
     }
   else
     {
@@ -823,6 +824,8 @@ net_recv_msg_timeout (T_CON_HANDLE * con_handle, char **msg, int *msg_size, T_CC
 	{
 	  int err_code = 0;
 	  int err_msg_size;
+
+	  hm_follow_auto_end_tran (con_handle, true);
 
 	  memcpy ((char *) &err_code, tmp_p + CAS_PROTOCOL_ERR_CODE_INDEX, CAS_PROTOCOL_ERR_CODE_SIZE);
 	  err_code = ntohl (err_code);
