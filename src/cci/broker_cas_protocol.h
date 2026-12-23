@@ -223,6 +223,10 @@ extern "C"
     CAS_FC_STREAM_READ_OPEN = 49,
     CAS_FC_STREAM_READ = 50,
     CAS_FC_STREAM_RELEASE = 51,
+    /* Drop uploads the driver discarded before an execute bound them; one an open statement binds stays. */
+    CAS_FC_STREAM_UPLOAD_RELEASE = 52,
+    /* The statement handle holds these uploads before it executes, so closing another statement keeps them. */
+    CAS_FC_STREAM_UPLOAD_HOLD = 53,
 
     /* Whenever you want to introduce a new function code, you must add a corresponding function entry to
      * server_fn_table of both CUBRID and (MySQL, Oracle). */
@@ -233,6 +237,21 @@ extern "C"
     CAS_FC_PREPARE_AND_EXECUTE_FOR_PROTO_V2 = 42
   };
   typedef enum t_cas_func_code T_CAS_FUNC_CODE;
+
+/* Compatibility aliases: COPY was the first consumer of the stream transport.
+ * The function-code values are unchanged (wire-compatible). */
+#define CAS_FC_COPY_SEND_DATA CAS_FC_STREAM_SEND_DATA
+#define CAS_FC_COPY_END       CAS_FC_STREAM_END
+
+/* The core bounds one download read by this, whatever was asked. */
+#define STREAM_READ_MAX_CHUNK (1024 * 1024)
+
+/* Leading byte of every BLOB/CLOB column sent to a PROTOCOL_V13 driver.  It says whether the payload is a
+ * reference to stored content (read with CAS_FC_STREAM_READ_*) or the content itself; the column type alone
+ * cannot distinguish them, because a scalar function result (CHAR_TO_CLOB('x')) is a LOB value with no storage
+ * behind it. */
+#define INTERNAL_LOB_WIRE_INLINE ((char) 0)
+#define INTERNAL_LOB_WIRE_REF    ((char) 1)
 
   enum t_cas_protocol
   {
@@ -250,7 +269,8 @@ extern "C"
     PROTOCOL_V11 = 11,		/* make out resultset */
     PROTOCOL_V12 = 12,		/* Remove trailing zeros from double and float types */
     PROTOCOL_V13 = 13,		/* CAS-issued session id required (not just optionally checked) for
-				 * QC/X1 query cancel, see KVE-2026-1827 */
+				 * QC/X1 query cancel; byte-stream transport (CAS_FC_STREAM_*, 45-53) and a
+				 * BLOB/CLOB column led by INTERNAL_LOB_WIRE_REF / _INLINE */
     CURRENT_PROTOCOL = PROTOCOL_V13
   };
   typedef enum t_cas_protocol T_CAS_PROTOCOL;
