@@ -6692,6 +6692,22 @@ cci_datasource_release_internal (T_CCI_DATASOURCE * ds, T_CON_HANDLE * con_handl
   if (ds->pool_prepared_statement == true)
     {
       hm_pool_restore_used_statements (con_handle);
+
+      /* a CCI_PREPARE_INCLUDE_INVISIBLE statement is not on the use list (USES_STMT_POOL), so one the caller left open is
+       * closed here */
+      for (i = 0; i < con_handle->max_req_handle; i++)
+	{
+	  T_REQ_HANDLE *req_handle = con_handle->req_handle_table[i];
+
+	  if (req_handle == NULL || USES_STMT_POOL (con_handle, req_handle->prepare_flag))
+	    {
+	      continue;
+	    }
+	  qe_discard_unsent_uploads (con_handle, req_handle, -1);
+	  map_close_ots (req_handle->mapped_stmt_id);
+	  qe_close_req_handle (req_handle, con_handle);
+	  hm_req_handle_free (con_handle, req_handle);
+	}
     }
   else
     {
