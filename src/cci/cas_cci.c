@@ -796,7 +796,8 @@ cci_cancel (int mapped_conn_id)
  * Note: Like cci_cancel (), it may be called while another thread waits in a request of the connection, and is meant
  *       for what cci_cancel () cannot end: a CAS that itself gets no answer from its server. The waiting thread looks
  *       at the limit at least every 5 seconds. Past it the request fails with CCI_ER_QUERY_TIMEOUT and the connection
- *       is closed, as its answer may still come. What the request did on the server is then unknown.
+ *       is closed, as its answer may still come. What the request did on the server is then unknown. The limit ends
+ *       with the connection: one that a later request opens has none.
  *       The caller sees to it that the handle is not disconnected during this call.
  */
 int
@@ -811,7 +812,7 @@ cci_set_answer_deadline (int mapped_conn_id, int timeout_msec)
       return error;
     }
 
-  if (timeout_msec <= 0)
+  if (timeout_msec <= 0 || IS_INVALID_SOCKET (con_handle->sock_fd))
     {
       con_handle->answer_deadline = 0;
     }

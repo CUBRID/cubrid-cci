@@ -929,6 +929,8 @@ error_return:
   CLOSE_SOCKET (con_handle->sock_fd);
   con_handle->sock_fd = INVALID_SOCKET;
   hm_stream_lost (con_handle);
+  /* the answer deadline was for the connection closed here, not for the one a later request opens */
+  con_handle->answer_deadline = 0;
   return result_code;
 }
 
