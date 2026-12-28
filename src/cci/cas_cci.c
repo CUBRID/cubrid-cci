@@ -1403,13 +1403,15 @@ cci_execute (int mapped_stmt_id, char flag, int max_col_size, T_CCI_ERROR * err_
     }
   set_start_time_for_query (con_handle, req_handle);
 
+  /* read before the prepare below: its reply puts the connection IN_TRAN, but it changes no data, so the execute is
+   * still the first of the transaction and may be run again on a new CAS */
+  is_first_exec_in_tran = IS_OUT_TRAN (con_handle);
+
   if (req_handle->valid == false)
     {
       error =
 	qe_prepare (req_handle, con_handle, req_handle->sql_text, req_handle->prepare_flag, &(con_handle->err_buf), 1);
     }
-
-  is_first_exec_in_tran = IS_OUT_TRAN (con_handle);
 
   if (error >= 0)
     {
@@ -1757,13 +1759,15 @@ cci_execute_array (int mapped_stmt_id, T_CCI_QUERY_RESULT ** qr, T_CCI_ERROR * e
     }
   set_start_time_for_query (con_handle, req_handle);
 
+  /* read before the prepare below: its reply puts the connection IN_TRAN, but it changes no data, so the execute is
+   * still the first of the transaction and may be run again on a new CAS */
+  is_first_exec_in_tran = IS_OUT_TRAN (con_handle);
+
   if (req_handle->valid == false)
     {
       error =
 	qe_prepare (req_handle, con_handle, req_handle->sql_text, req_handle->prepare_flag, &(con_handle->err_buf), 1);
     }
-
-  is_first_exec_in_tran = IS_OUT_TRAN (con_handle);
 
   if (error >= 0)
     {
