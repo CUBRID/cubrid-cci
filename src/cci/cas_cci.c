@@ -7538,8 +7538,10 @@ cci_internal_lob_open (int mapped_conn_id, const char *locator, int locator_len,
     {
       if (NEED_TO_RECONNECT (con_handle, error))
 	{
-	  /* Finally, reset_connect will return ER_TIMEOUT */
+	  /* the reconnect takes at most login_timeout, as cci_connect () does */
+	  SET_START_TIME_FOR_LOGIN (con_handle);
 	  error = reset_connect (con_handle, NULL, &(con_handle->err_buf));
+	  RESET_START_TIME (con_handle);
 	  if (error != CCI_ER_NO_ERROR)
 	    {
 	      break;
