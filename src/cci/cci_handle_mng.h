@@ -163,6 +163,7 @@ typedef struct
   INT64 lob_content_bytes;	/* of the internal LOBs bind_value holds by content */
   long long *unsent_uploads;	/* per bind, an upload token bound by cci_bind_internal_lob_upload no execute sent */
   long long *bound_uploads;	/* per bind, the upload token bound there, executed or not */
+  long long *executed_uploads;	/* per bind, the token the last execute sent: the CAS keeps it until the next one */
   char *bind_mode;
   T_CCI_COL_INFO *col_info;
   int bind_array_size;

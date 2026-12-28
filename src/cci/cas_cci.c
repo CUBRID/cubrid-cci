@@ -1477,6 +1477,10 @@ execute_end:
     {
       /* the CAS holds the uploads it bound now, and releases them with the statement */
       memset (req_handle->unsent_uploads, 0, sizeof (long long) * req_handle->num_bind);
+      if (req_handle->bound_uploads != NULL && req_handle->executed_uploads != NULL)
+	{
+	  memcpy (req_handle->executed_uploads, req_handle->bound_uploads, sizeof (long long) * req_handle->num_bind);
+	}
     }
 
   if (error == CCI_ER_QUERY_TIMEOUT && con_handle->disconnect_on_query_timeout)
