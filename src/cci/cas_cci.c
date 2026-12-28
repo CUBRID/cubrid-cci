@@ -787,6 +787,47 @@ cci_cancel (int mapped_conn_id)
   return error;
 }
 
+/*
+ * cci_set_answer_deadline () - limit how long the requests of a connection wait for their answers
+ *   return: CCI_ER_NO_ERROR, or an error when the connection is closed already
+ *   mapped_conn_id(in):
+ *   timeout_msec(in): time from now, 0 to remove the limit. A limit set before that ends earlier stays.
+ *
+ * Note: Like cci_cancel (), it may be called while another thread waits in a request of the connection, and is meant
+ *       for what cci_cancel () cannot end: a CAS that itself gets no answer from its server. The waiting thread looks
+ *       at the limit at least every 5 seconds. Past it the request fails with CCI_ER_QUERY_TIMEOUT and the connection
+ *       is closed, as its answer may still come. What the request did on the server is then unknown.
+ *       The caller sees to it that the handle is not disconnected during this call.
+ */
+int
+cci_set_answer_deadline (int mapped_conn_id, int timeout_msec)
+{
+  T_CON_HANDLE *con_handle = NULL;
+  int error;
+
+  error = hm_get_connection_force (mapped_conn_id, &con_handle);
+  if (error != CCI_ER_NO_ERROR)
+    {
+      return error;
+    }
+
+  if (timeout_msec <= 0)
+    {
+      con_handle->answer_deadline = 0;
+    }
+  else
+    {
+      INT64 deadline = net_clock_msec () + timeout_msec;
+
+      if (con_handle->answer_deadline == 0 || deadline < con_handle->answer_deadline)
+	{
+	  con_handle->answer_deadline = deadline;
+	}
+    }
+
+  return IS_INVALID_SOCKET (con_handle->sock_fd) ? CCI_ER_COMMUNICATION : CCI_ER_NO_ERROR;
+}
+
 static int
 cci_end_tran_internal (T_CON_HANDLE * con_handle, char type)
 {

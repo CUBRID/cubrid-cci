@@ -988,6 +988,7 @@ extern "C"
   extern int cci_register_out_param (int req_h_id, int index);
   extern int cci_register_out_param_ex (int req_h_id, int index, T_CCI_U_TYPE u_type);
   extern int cci_cancel (int con_h_id);
+  extern int cci_set_answer_deadline (int con_h_id, int timeout_msec);
   extern int cci_get_error_msg (int err_code, T_CCI_ERROR * err_buf, char *out_buf, int out_buf_size);
   extern int cci_get_err_msg (int err_code, char *buf, int bufsize);
   extern int cci_set_charset (int con_h_id, char *charset);

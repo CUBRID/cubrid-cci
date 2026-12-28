@@ -44,6 +44,8 @@
 #include <fcntl.h>
 #include <errno.h>
 #include <assert.h>
+#include <limits.h>
+#include <time.h>
 
 #if defined(WINDOWS)
 #include <winsock2.h>
@@ -136,6 +138,8 @@ static int net_cancel_request_w_local_port (unsigned char *ip_addr, int port, in
 static int net_cancel_request_wo_local_port (unsigned char *ip_addr, int port, int pid);
 static int net_status_request (unsigned char *ip_addr, int port, int cas_pid, char *sessionid, int timeout_msec);
 static int net_status_recv_stream (SOCKET sock_fd, char *buf, int size, int timeout);
+
+static int net_answer_deadline_left (T_CON_HANDLE * con_handle);
 
 static int ssl_session_init (T_CON_HANDLE * con_handle, SOCKET sock_fd, const char *hostname, int timeout_msec,
 			     T_CCI_ERROR * err_buf);
@@ -476,10 +480,17 @@ net_cancel_request_internal (unsigned char *ip_addr, int port, char *msg, int ms
   int err_code;
   T_CON_HANDLE *con_handle = NULL;
   con_handle = (T_CON_HANDLE *) MALLOC (sizeof (T_CON_HANDLE));
+  if (con_handle == NULL)
+    {
+      return CCI_ER_NO_MORE_MEMORY;
+    }
   memset (con_handle, 0, sizeof (T_CON_HANDLE));
 
-  if (connect_srv (ip_addr, port, 0, &srv_sock_fd, 0) < 0)
+  /* the caller cancels a request of another thread, and must not wait without a limit for a broker that does not
+   * answer either */
+  if (connect_srv (ip_addr, port, 0, &srv_sock_fd, SOCKET_TIMEOUT) < 0)
     {
+      FREE_MEM (con_handle);
       return CCI_ER_CONNECT;
     }
 
@@ -490,7 +501,7 @@ net_cancel_request_internal (unsigned char *ip_addr, int port, char *msg, int ms
       goto cancel_error;
     }
 
-  if (net_recv_stream (con_handle, ip_addr, port, (char *) &err_code, 4, 0) < 0)
+  if (net_recv_stream (con_handle, ip_addr, port, (char *) &err_code, 4, SOCKET_TIMEOUT) < 0)
     {
       err_code = CCI_ER_COMMUNICATION;
       goto cancel_error;
@@ -570,6 +581,40 @@ net_cancel_request_ex (unsigned char *ip_addr, int port, int pid, char *session_
     }
 
   return net_cancel_request_internal (ip_addr, port, (char *) msg, msglen);
+}
+
+/*
+ * net_clock_msec () - a clock in msec that a change of the system time does not move
+ */
+INT64
+net_clock_msec (void)
+{
+#if defined(WINDOWS)
+  return (INT64) GetTickCount64 ();
+#else
+  struct timespec ts;
+
+  clock_gettime (CLOCK_MONOTONIC, &ts);
+  return (INT64) ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+#endif
+}
+
+/*
+ * net_answer_deadline_left () - msec until the answer deadline of the connection (cci_set_answer_deadline ())
+ *   return: 0 when it has passed, -1 when there is none
+ */
+static int
+net_answer_deadline_left (T_CON_HANDLE * con_handle)
+{
+  INT64 deadline = con_handle->answer_deadline;
+  INT64 left;
+
+  if (deadline == 0)
+    {
+      return -1;
+    }
+  left = deadline - net_clock_msec ();
+  return left <= 0 ? 0 : (int) MIN (left, INT_MAX);
 }
 
 int
@@ -762,7 +807,9 @@ net_recv_msg_timeout (T_CON_HANDLE * con_handle, char **msg, int *msg_size, T_CC
     }
   if (result_code < 0)
     {
-      if (result_code == CCI_ER_QUERY_TIMEOUT)
+      /* past the answer deadline the connection is given up at once: the cancel was tried before or is of no use, and
+       * the wait below has no limit */
+      if (result_code == CCI_ER_QUERY_TIMEOUT && net_answer_deadline_left (con_handle) != 0)
 	{
 	  /* send cancel message */
 	  net_cancel_request (con_handle);
@@ -1266,13 +1313,22 @@ net_recv_stream (T_CON_HANDLE * con_handle, unsigned char *ip_addr, int port, ch
   int polling_timeout;
 #endif
   int n;
+  int deadline_left;
   bool retry = false;
+  bool is_cas_busy = false;
   T_BROKER_VERSION broker_ver;
 
   while (tot_read_len < size)
     {
       if (con_handle->ssl_handle.is_connected == false || SSL_has_pending (con_handle->ssl_handle.ssl) <= 0)
 	{
+	  /* read again for every wait: another thread may have set it during the last one */
+	  deadline_left = net_answer_deadline_left (con_handle);
+	  if (deadline_left == 0)
+	    {
+	      return CCI_ER_QUERY_TIMEOUT;
+	    }
+
 #if defined(WINDOWS)
 
 	  FD_ZERO (&rfds);
@@ -1287,6 +1343,12 @@ net_recv_stream (T_CON_HANDLE * con_handle, unsigned char *ip_addr, int port, ch
 	    {
 	      tv.tv_sec = timeout / 1000;
 	      tv.tv_usec = (timeout % 1000) * 1000;
+	    }
+
+	  if (deadline_left > 0 && deadline_left < tv.tv_sec * 1000 + tv.tv_usec / 1000)
+	    {
+	      tv.tv_sec = deadline_left / 1000;
+	      tv.tv_usec = (deadline_left % 1000) * 1000;
 	    }
 
 	  n = select (con_handle->sock_fd + 1, &rfds, NULL, NULL, &tv);
@@ -1304,12 +1366,22 @@ net_recv_stream (T_CON_HANDLE * con_handle, unsigned char *ip_addr, int port, ch
 	      polling_timeout = timeout;
 	    }
 
+	  if (deadline_left > 0 && deadline_left < polling_timeout)
+	    {
+	      polling_timeout = deadline_left;
+	    }
+
 	  n = poll (po, 1, polling_timeout);
 
 #endif
 	  if (n == 0)
 	    {
 	      /* select / poll return time out */
+	      if (net_answer_deadline_left (con_handle) == 0)
+		{
+		  return CCI_ER_QUERY_TIMEOUT;
+		}
+
 	      if (timeout > 0)
 		{
 		  timeout -= SOCKET_TIMEOUT;
@@ -1322,6 +1394,11 @@ net_recv_stream (T_CON_HANDLE * con_handle, unsigned char *ip_addr, int port, ch
 		    {
 		      continue;
 		    }
+		}
+
+	      if (is_cas_busy)
+		{
+		  continue;
 		}
 
 	      broker_ver = hm_get_broker_version (con_handle);
@@ -1337,6 +1414,9 @@ net_recv_stream (T_CON_HANDLE * con_handle, unsigned char *ip_addr, int port, ch
 		      retry = true;
 		      continue;
 		    }
+		  /* the CAS works on the request: only wait from now on, but in slices, to see an answer deadline */
+		  is_cas_busy = true;
+		  continue;
 		}
 	      else
 		{
