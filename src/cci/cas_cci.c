@@ -738,6 +738,8 @@ cci_disconnect (int mapped_conn_id, T_CCI_ERROR * err_buf)
       if (con_handle->broker_info[BROKER_INFO_CCI_PCONNECT])
 	{
 	  cci_end_tran_internal (con_handle, CCI_TRAN_ROLLBACK);
+	  /* the answer deadline was for this user of the connection, not for the one that gets it from the pool */
+	  con_handle->answer_deadline = 0;
 
 	  MUTEX_LOCK (con_handle_table_mutex);
 	  if ((con_handle->id >= 1 && con_handle->id <= MAX_CON_HANDLE) && hm_put_con_to_pool (con_handle->id) >= 0)
@@ -797,7 +799,8 @@ cci_cancel (int mapped_conn_id)
  *       for what cci_cancel () cannot end: a CAS that itself gets no answer from its server. The waiting thread looks
  *       at the limit at least every 5 seconds. Past it the request fails with CCI_ER_QUERY_TIMEOUT and the connection
  *       is closed, as its answer may still come. What the request did on the server is then unknown. The limit ends
- *       with the connection: one that a later request opens has none.
+ *       with the connection: one that a later request opens has none, nor has a pooled connection (CCI_PCONNECT, a
+ *       datasource) after cci_disconnect ().
  *       The caller sees to it that the handle is not disconnected during this call.
  */
 int
@@ -5692,6 +5695,11 @@ get_new_connection (char *ip, int port, char *db_name, char *db_user, char *dbpa
     {
       con_handle = hm_con_handle_alloc (ip, port, db_name, db_user, dbpasswd, sslmode > CCI_SSLMODE_DISABLED);
     }
+  else
+    {
+      /* a connection from the pool (CCI_PCONNECT) starts without the answer deadline of its previous user */
+      con_handle->answer_deadline = 0;
+    }
 
   MUTEX_UNLOCK (con_handle_table_mutex);
 
@@ -6736,6 +6744,9 @@ cci_datasource_release_internal (T_CCI_DATASOURCE * ds, T_CON_HANDLE * con_handl
     {
       qe_close_req_handle_all (con_handle);
     }
+
+  /* the answer deadline was for this user of the connection, not for the one that borrows it next */
+  con_handle->answer_deadline = 0;
 
   /* critical section begin */
   pthread_mutex_lock ((pthread_mutex_t *) ds->mutex);
