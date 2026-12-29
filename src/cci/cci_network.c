@@ -142,6 +142,7 @@ static int ssl_session_init (T_CON_HANDLE * con_handle, SOCKET sock_fd, const ch
 static void set_socket_io_timeout (SOCKET sock_fd, int timeout_msec);
 static bool ssl_timed_out (SSL * ssl, int ret);
 static const char *ssl_handshake_failure_reason (void);
+static bool keeps_tran_on_error (char func_code);
 /************************************************************************
  * INTERFACE VARIABLES							*
  ************************************************************************/
@@ -644,12 +645,28 @@ net_check_cas_request (T_CON_HANDLE * con_handle)
   return err_code;
 }
 
+/* after these requests the CAS puts back the status it had before them (FUNC_NEEDS_RESTORING_CON_STATUS in the engine),
+ * and their errors end no transaction */
+static bool
+keeps_tran_on_error (char func_code)
+{
+  return (func_code == CAS_FC_GET_ATTR_TYPE_STR || func_code == CAS_FC_GET_DB_PARAMETER
+	  || func_code == CAS_FC_SET_DB_PARAMETER || func_code == CAS_FC_GET_DB_VERSION
+	  || func_code == CAS_FC_CLOSE_REQ_HANDLE || func_code == CAS_FC_CURSOR_CLOSE);
+}
+
 int
 net_send_msg (T_CON_HANDLE * con_handle, char *msg, int size)
 {
   MSG_HEADER send_msg_header;
   int err;
   struct timeval ts, te;
+
+  con_handle->last_func_code = msg[0];
+  if (msg[0] != CAS_FC_STREAM_SEND_DATA && msg[0] != CAS_FC_STREAM_ABORT)
+    {
+      con_handle->upload_owes_nothing = false;
+    }
 
   init_msg_header (&send_msg_header);
 
@@ -825,7 +842,10 @@ net_recv_msg_timeout (T_CON_HANDLE * con_handle, char **msg, int *msg_size, T_CC
 	  int err_code = 0;
 	  int err_msg_size;
 
-	  hm_follow_auto_end_tran (con_handle, true);
+	  if (!keeps_tran_on_error (con_handle->last_func_code))
+	    {
+	      hm_follow_auto_end_tran (con_handle, true);
+	    }
 
 	  memcpy ((char *) &err_code, tmp_p + CAS_PROTOCOL_ERR_CODE_INDEX, CAS_PROTOCOL_ERR_CODE_SIZE);
 	  err_code = ntohl (err_code);

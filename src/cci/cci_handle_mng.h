@@ -270,6 +270,11 @@ typedef struct
   char stream_handle_overflow;
   /* an upload the driver opened out of a transaction began the transaction the connection is in (qe_stream_init) */
   char stream_began_tran;
+  /* the function code of the last request sent, which the reply being read answers */
+  char last_func_code;
+  /* the transaction began with the open of an internal LOB upload, and only its data followed: its abort rolls nothing
+   * back */
+  char upload_owes_nothing;
   T_CCI_SESSION_ID session_id;
   T_CCI_DATASOURCE *datasource;
   CCI_MHT_TABLE *stmt_pool;

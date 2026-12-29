@@ -7357,9 +7357,8 @@ cci_stream_pack_int64 (char *ptr, unsigned long long value)
     }
 }
 
-/* STREAM_KIND_INTERNAL_LOB, as the engine's internal_lob_stream_kind.h defines it.
+/* STREAM_KIND_INTERNAL_LOB (cci_query_execute.h)
  * config: version (int), type (int, 0 = BLOB, 1 = CLOB), data length (int64), logical length (int64) */
-#define STREAM_KIND_INTERNAL_LOB 1
 #define INTERNAL_LOB_STREAM_CONFIG_VERSION 1
 #define INTERNAL_LOB_STREAM_CONFIG_SIZE (NET_SIZE_INT * 2 + NET_SIZE_INT64 * 2)
 /* the logical length the engine checks: bits for a BLOB, bytes for a CLOB; -1 (not known) stays */
