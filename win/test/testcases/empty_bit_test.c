@@ -27,6 +27,8 @@
  *   - B'' as an element of a collection -> cci_set_get indicator 0, ""
  *   - a set made by cci_set_make of B'', NULL and B'1010', with no server
  *                             -> cci_set_get gives them back: "", NULL, "A0"
+ *   - B'' and NULL bound by cci_bind_param, alone and in a set
+ *                             -> stored as B'' and NULL
  *
  *   win\build.bat test                          (Windows)
  *   win/test/run_test.sh -n empty_bit_test      (Linux)
@@ -336,10 +338,7 @@ check_set_element (int con, const char *sql)
   cci_close_req_handle (req);
 }
 
-/*
- * A set made by cci_set_make() keeps a NULL element as size 0, the way it sends it to the CAS, so a NULL
- * and B'' have to be told apart there too when cci_set_get() reads them back.
- */
+/* cci_set_get() has to tell a NULL and B'' apart in a set that has not been sent to a server too. */
 static void
 check_made_set (void)
 {
@@ -383,6 +382,84 @@ check_made_set (void)
   cci_set_free (set);
 }
 
+static void
+insert_bound (int con, const char *column, int id, T_CCI_A_TYPE a_type, void *value, T_CCI_U_TYPE u_type)
+{
+  char sql[MAX_LINE_LEN];
+  T_CCI_ERROR err;
+  int req, res;
+
+  memset (&err, 0, sizeof (err));
+  sprintf (sql, "INSERT INTO " TEST_TABLE " (id, %s) VALUES (?, ?)", column);
+  req = cci_prepare (con, sql, 0, &err);
+  if (req < 0)
+    {
+      report_error (sql, req, &err);
+      return;
+    }
+  cci_bind_param (req, 1, CCI_A_TYPE_INT, &id, CCI_U_TYPE_INT, 0);
+  res = cci_bind_param (req, 2, a_type, value, u_type, CCI_BIND_PTR);
+  if (res >= 0)
+    {
+      res = cci_execute (req, 0, 0, &err);
+    }
+  if (res < 0)
+    {
+      report_error (sql, res, &err);
+    }
+  cci_close_req_handle (req);
+}
+
+/*
+ * What a bind stores: NULL, B'', B'' whose buf is NULL and B'1010', then a set of B'', NULL and B'1010'.
+ * A server before 11.5 stores B'' as NULL.
+ */
+static void
+check_bind (int con)
+{
+  static const int sizes[] = { 0, 0, 0, 1 };
+  static const int element_sizes[] = { 0, 0, 1 };
+  const char *strs[] = { NULL, "", "", "A0" };
+  const char *element_strs[] = { "", NULL, "A0" };
+  unsigned char a0 = 0xa0;
+  T_CCI_BIT bits[4];
+  int inds[3] = { 0, 1, 0 };
+  T_CCI_SET set = NULL;
+  char version[MAX_VALUE_LEN] = "";
+  int major = 0, minor = 0;
+  int i, res;
+
+  cci_get_db_version (con, version, sizeof (version));
+  sscanf (version, "%d.%d", &major, &minor);
+  if (major < 11 || (major == 11 && minor < 5))
+    {
+      strs[1] = NULL;
+      strs[2] = NULL;
+      element_strs[0] = NULL;
+    }
+
+  memset (bits, 0, sizeof (bits));
+  bits[1].buf = (char *) "";
+  bits[3].size = 1;
+  bits[3].buf = (char *) &a0;
+
+  for (i = 0; i < 4; i++)
+    {
+      insert_bound (con, "vb", 11 + i, CCI_A_TYPE_BIT, i == 0 ? NULL : &bits[i], CCI_U_TYPE_VARBIT);
+    }
+  check_query (con, "SELECT vb FROM " TEST_TABLE " WHERE id > 10 ORDER BY id", 4, strs, sizes);
+
+  res = cci_set_make (&set, CCI_U_TYPE_VARBIT, 3, bits + 1, inds);
+  if (res < 0)
+    {
+      report_error ("cci_set_make", res, NULL);
+      return;
+    }
+  insert_bound (con, "vbs", 21, CCI_A_TYPE_SET, set, CCI_U_TYPE_SEQUENCE);
+  cci_set_free (set);
+  check_query (con, "SELECT x.e FROM " TEST_TABLE ", TABLE(vbs) AS x(e) WHERE id = 21", 3, element_strs, element_sizes);
+}
+
 int
 main (int argc, char *argv[])
 {
@@ -421,13 +498,14 @@ main (int argc, char *argv[])
 
   fprintf (stderr, "WARNING: %s.%s will be dropped and created again.\n", config.database, TEST_TABLE);
   exec_sql (con, "DROP TABLE IF EXISTS " TEST_TABLE, &err);
-  res = exec_sql (con, "CREATE TABLE " TEST_TABLE " (id INT PRIMARY KEY, vb BIT VARYING(16))", &err);
+  res = exec_sql (con, "CREATE TABLE " TEST_TABLE " (id INT PRIMARY KEY, vb BIT VARYING(16),"
+		  " vbs SEQUENCE OF BIT VARYING(16))", &err);
   if (res < 0)
     {
       report_error ("create table", res, &err);
       goto end;
     }
-  res = exec_sql (con, "INSERT INTO " TEST_TABLE " VALUES (1, B''), (2, NULL), (3, B'1010')", &err);
+  res = exec_sql (con, "INSERT INTO " TEST_TABLE " (id, vb) VALUES (1, B''), (2, NULL), (3, B'1010')", &err);
   if (res < 0)
     {
       report_error ("insert", res, &err);
@@ -438,6 +516,7 @@ main (int argc, char *argv[])
   check_query (con, "SELECT CAST('' AS BIT VARYING(80)) FROM db_root", 1, cast_strs, cast_sizes);
   check_set_element (con, "SELECT SEQUENCE{vb} FROM " TEST_TABLE " WHERE id = 1");
   check_made_set ();
+  check_bind (con);
 
 drop:
   exec_sql (con, "DROP TABLE IF EXISTS " TEST_TABLE, &err);

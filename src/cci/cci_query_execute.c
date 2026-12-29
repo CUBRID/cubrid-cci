@@ -184,6 +184,8 @@ static int col_get_info_decode (char *buf_p, int remain_size, int *col_size, int
 static int next_result_info_decode (char *buf, int size, T_REQ_HANDLE * req_handle);
 static int bind_value_conversion (T_CCI_A_TYPE a_type, T_CCI_U_TYPE u_type, char flag, void *value, int length,
 				  T_BIND_VALUE * bind_value);
+static char *bit_value_data (T_CCI_BIT * bit_value);
+static void add_arg_null (T_NET_BUF * net_buf, T_CON_HANDLE * con_handle);
 static int bind_value_to_net_buf (T_NET_BUF * net_buf, T_CCI_U_TYPE u_type, void *value, int size, char *charset,
 				  bool set_default_value, bool typed_null, T_CON_HANDLE * con_handle);
 static int execute_array_info_decode (char *buf, int size, char flag, T_CCI_QUERY_RESULT ** qr, int *res_remain_size);
@@ -2183,7 +2185,7 @@ qe_oid_put (T_CON_HANDLE * con_handle, char *oid_str, char **attr_name, char **n
       ADD_ARG_BYTES (&net_buf, &u_type, 1);
       if (new_val[i] == NULL)
 	{
-	  ADD_ARG_BYTES (&net_buf, NULL, 0);
+	  add_arg_null (&net_buf, con_handle);
 	}
       else
 	{
@@ -2275,7 +2277,7 @@ qe_oid_put2 (T_CON_HANDLE * con_handle, char *oid_str, char **attr_name, void **
 	    case CCI_A_TYPE_BIT:
 	      data_size = ((T_CCI_BIT *) (new_val[i]))->size;
 	      u_type = CCI_U_TYPE_BIT;
-	      value = ((T_CCI_BIT *) (new_val[i]))->buf;
+	      value = bit_value_data ((T_CCI_BIT *) (new_val[i]));
 	      break;
 	    case CCI_A_TYPE_DATE:
 	      data_size = NET_SIZE_DATETIME;
@@ -2835,7 +2837,7 @@ qe_col_set_add_drop (T_CON_HANDLE * con_handle, char col_cmd, char *oid_str, con
   ADD_ARG_BYTES (&net_buf, &u_type, 1);
   if (value == NULL)
     {
-      ADD_ARG_BYTES (&net_buf, NULL, 0);
+      add_arg_null (&net_buf, con_handle);
     }
   else
     {
@@ -2891,7 +2893,7 @@ qe_col_seq_op (T_CON_HANDLE * con_handle, char col_cmd, char *oid_str, const cha
       ADD_ARG_BYTES (&net_buf, &u_type, 1);
       if (value == NULL)
 	{
-	  ADD_ARG_BYTES (&net_buf, NULL, 0);
+	  add_arg_null (&net_buf, con_handle);
 	}
       else
 	{
@@ -6792,7 +6794,7 @@ bind_value_conversion (T_CCI_A_TYPE a_type, T_CCI_U_TYPE u_type, char flag, void
 
 	    if (flag == CCI_BIND_PTR)
 	      {
-		bind_value->value = bit_value->buf;
+		bind_value->value = bit_value_data (bit_value);
 		bind_value->flag = BIND_PTR_STATIC;
 	      }
 	    else
@@ -6976,6 +6978,27 @@ bind_value_conversion (T_CCI_A_TYPE a_type, T_CCI_U_TYPE u_type, char flag, void
   return 0;
 }
 
+/* A NULL pointer goes to the CAS as a NULL, so an empty bit string needs a pointer even when its buf is NULL. */
+static char *
+bit_value_data (T_CCI_BIT * bit_value)
+{
+  if (bit_value->size == 0)
+    {
+      return (char *) "";
+    }
+  return bit_value->buf;
+}
+
+/* The NULL of a BIT or BIT VARYING sent with a size of 0 would be stored as an empty bit string, and an older broker
+ * fails on -1. */
+static void
+add_arg_null (T_NET_BUF * net_buf, T_CON_HANDLE * con_handle)
+{
+  bool reads_null_size = hm_broker_understand_the_protocol (hm_get_broker_version (con_handle), PROTOCOL_V13);
+
+  net_buf_cp_int (net_buf, reads_null_size ? -1 : 0);
+}
+
 static int
 bind_value_to_net_buf (T_NET_BUF * net_buf, T_CCI_U_TYPE u_type, void *value, int size, char *charset,
 		       bool set_default_value, bool typed_null, T_CON_HANDLE * con_handle)
@@ -6993,7 +7016,7 @@ bind_value_to_net_buf (T_NET_BUF * net_buf, T_CCI_U_TYPE u_type, void *value, in
 	  u_type = CCI_U_TYPE_NULL;
 	}
       ADD_ARG_BYTES (net_buf, &u_type, 1);
-      ADD_ARG_BYTES (net_buf, NULL, 0);
+      add_arg_null (net_buf, con_handle);
       return 0;
     }
 
@@ -7036,7 +7059,7 @@ bind_value_to_net_buf (T_NET_BUF * net_buf, T_CCI_U_TYPE u_type, void *value, in
     case CCI_U_TYPE_NUMERIC:
       if (value == NULL)
 	{
-	  ADD_ARG_BYTES (net_buf, NULL, 0);
+	  add_arg_null (net_buf, con_handle);
 	}
       else
 	{
@@ -7048,11 +7071,17 @@ bind_value_to_net_buf (T_NET_BUF * net_buf, T_CCI_U_TYPE u_type, void *value, in
     case CCI_U_TYPE_SEQUENCE:
       if (value == NULL)
 	{
-	  ADD_ARG_BYTES (net_buf, NULL, 0);
+	  add_arg_null (net_buf, con_handle);
 	}
       else
 	{
 	  ADD_ARG_BYTES (net_buf, value, size);
+	  if (net_buf->err_code >= 0
+	      && !hm_broker_understand_the_protocol (hm_get_broker_version (con_handle), PROTOCOL_V13))
+	    {
+	      /* the elements follow the element type, one byte */
+	      t_set_clear_null_size (net_buf->data + net_buf->data_size - size + 1, size - 1);
+	    }
 	}
       break;
     case CCI_U_TYPE_BIT:
@@ -7071,10 +7100,10 @@ bind_value_to_net_buf (T_NET_BUF * net_buf, T_CCI_U_TYPE u_type, void *value, in
     case CCI_U_TYPE_INTERNAL_CLOB_UPLOAD:
       /* The marker string identifies a completed server-side stream upload; send it verbatim so the
        * server can bind the staged LOB. Without this case it would fall through to the default and be
-       * sent as a zero-length argument, which the server turns into NULL. */
+       * sent as a NULL. */
       if (value == NULL)
 	{
-	  ADD_ARG_BYTES (net_buf, NULL, 0);
+	  add_arg_null (net_buf, con_handle);
 	}
       else
 	{
@@ -7181,7 +7210,7 @@ bind_value_to_net_buf (T_NET_BUF * net_buf, T_CCI_U_TYPE u_type, void *value, in
     case CCI_U_TYPE_OBJECT:
       if (value == NULL)
 	{
-	  ADD_ARG_BYTES (net_buf, NULL, 0);
+	  add_arg_null (net_buf, con_handle);
 	}
       else
 	{
@@ -7196,7 +7225,7 @@ bind_value_to_net_buf (T_NET_BUF * net_buf, T_CCI_U_TYPE u_type, void *value, in
        * internal LOB goes as an upload */
       if (value == NULL)
 	{
-	  ADD_ARG_BYTES (net_buf, NULL, 0);
+	  add_arg_null (net_buf, con_handle);
 	}
       else if (size < 0)
 	{
@@ -7208,7 +7237,7 @@ bind_value_to_net_buf (T_NET_BUF * net_buf, T_CCI_U_TYPE u_type, void *value, in
 	}
       break;
     default:
-      ADD_ARG_BYTES (net_buf, NULL, 0);
+      add_arg_null (net_buf, con_handle);
       break;
     }
 
