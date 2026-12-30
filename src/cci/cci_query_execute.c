@@ -7897,6 +7897,9 @@ qe_stream_init (T_CON_HANDLE * con_handle, int stream_kind, const char *config, 
   ADD_ARG_BYTES (&net_buf, &flags, 1);
   ADD_ARG_BYTES (&net_buf, data, data_len);
 
+  /* an internal LOB upload does no work in the transaction until its END, and the CAS rolls back for none of its
+   * failures: set before the open, whose own failure is one of them */
+  con_handle->upload_owes_nothing = (was_out_of_tran && stream_kind == STREAM_KIND_INTERNAL_LOB);
   err_code = qe_stream_request (con_handle, &net_buf, &result_msg, &result_msg_size, err_buf);
   if (flags & CAS_STREAM_FLAG_FINAL)
     {
@@ -7908,8 +7911,6 @@ qe_stream_init (T_CON_HANDLE * con_handle, int stream_kind, const char *config, 
   if (was_out_of_tran && con_handle->con_status == CCI_CON_STATUS_IN_TRAN)
     {
       con_handle->stream_began_tran = true;
-      /* an internal LOB upload does no work in the transaction until its END */
-      con_handle->upload_owes_nothing = (stream_kind == STREAM_KIND_INTERNAL_LOB);
     }
 
   return err_code;
@@ -7929,8 +7930,8 @@ qe_stream_abort (T_CON_HANDLE * con_handle, T_CCI_ERROR * err_buf)
   err_code = qe_stream_request (con_handle, &net_buf, NULL, NULL, err_buf);
   /* An abort that succeeds may still roll back: the auto-commit an upload's open deferred to its END, or the one a
    * download closed while the upload was open left to it, is paid as a rollback. The reply does not tell which, so it
-   * is taken as a rollback, unless the transaction began with the open of an internal LOB upload, which defers no
-   * auto-commit, and only its data followed. */
+   * is taken as a rollback, unless an internal LOB upload, which defers no auto-commit, was opened out of a
+   * transaction and only its own requests followed. */
   con_handle->upload_owes_nothing = false;
   if (!owes_nothing)
     {

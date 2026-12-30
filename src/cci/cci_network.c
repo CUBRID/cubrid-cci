@@ -663,7 +663,8 @@ net_send_msg (T_CON_HANDLE * con_handle, char *msg, int size)
   struct timeval ts, te;
 
   con_handle->last_func_code = msg[0];
-  if (msg[0] != CAS_FC_STREAM_SEND_DATA && msg[0] != CAS_FC_STREAM_ABORT)
+  if (msg[0] != CAS_FC_STREAM_INIT && msg[0] != CAS_FC_STREAM_SEND_DATA && msg[0] != CAS_FC_STREAM_END
+      && msg[0] != CAS_FC_STREAM_ABORT)
     {
       con_handle->upload_owes_nothing = false;
     }
@@ -842,7 +843,7 @@ net_recv_msg_timeout (T_CON_HANDLE * con_handle, char **msg, int *msg_size, T_CC
 	  int err_code = 0;
 	  int err_msg_size;
 
-	  if (!keeps_tran_on_error (con_handle->last_func_code))
+	  if (!keeps_tran_on_error (con_handle->last_func_code) && !con_handle->upload_owes_nothing)
 	    {
 	      hm_follow_auto_end_tran (con_handle, true);
 	    }

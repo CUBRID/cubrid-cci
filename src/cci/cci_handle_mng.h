@@ -272,8 +272,8 @@ typedef struct
   char stream_began_tran;
   /* the function code of the last request sent, which the reply being read answers */
   char last_func_code;
-  /* the transaction began with the open of an internal LOB upload, and only its data followed: its abort rolls nothing
-   * back */
+  /* an internal LOB upload was opened out of a transaction, and only its own requests followed: the CAS rolls back for
+   * none of their errors, nor for its abort */
   char upload_owes_nothing;
   T_CCI_SESSION_ID session_id;
   T_CCI_DATASOURCE *datasource;
