@@ -2363,7 +2363,16 @@ cci_close_req_handle (int mapped_stmt_id)
 	  && !hm_stream_holds_tran (con_handle))
 	{
 	  T_CCI_ERROR err_buf;
+	  int req_handle_index = req_handle->req_handle_index;
+
 	  qe_end_tran (con_handle, CCI_TRAN_ROLLBACK, &err_buf);
+	  if (con_handle->req_handle_table[req_handle_index - 1] == NULL)
+	    {
+	      /* with STATEMENT_POOLING=OFF the rollback freed every request handle, this one too: there is nothing
+	       * left to pool or to close */
+	      req_handle = NULL;
+	      goto cci_close_req_handle_end;
+	    }
 	}
 
       error = hm_req_add_to_pool (con_handle, req_handle->sql_text, mapped_stmt_id, req_handle);
