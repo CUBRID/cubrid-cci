@@ -8500,8 +8500,8 @@ qe_stream_upload_hold (T_CON_HANDLE * con_handle, int server_handle_id, long lon
   return qe_stream_request (con_handle, &net_buf, NULL, NULL, err_buf);
 }
 
-/* req_handle has just bound token. If another statement of the connection binds it too, every one of them still to
- * execute with it holds it on the CAS, so closing or re-executing one does not release it under the others. */
+/* req_handle has just bound token. If another statement of the connection binds it too, or executed with it last, every
+ * one still to execute with it holds it on the CAS, so closing or re-executing one does not release it under the others. */
 void
 qe_hold_shared_upload (T_CON_HANDLE * con_handle, T_REQ_HANDLE * req_handle, long long token)
 {
@@ -8515,7 +8515,8 @@ qe_hold_shared_upload (T_CON_HANDLE * con_handle, T_REQ_HANDLE * req_handle, lon
 
       for (j = 0; other != NULL && other != req_handle && other->bound_uploads != NULL && j < other->num_bind; j++)
 	{
-	  shared = shared || other->bound_uploads[j] == token;
+	  shared = shared || other->bound_uploads[j] == token
+	    || (other->executed_uploads != NULL && other->executed_uploads[j] == token);
 	}
     }
   for (i = 0; shared && i < con_handle->max_req_handle; i++)
@@ -8619,6 +8620,7 @@ qe_bind_internal_lob_upload (T_CON_HANDLE * con_handle, T_REQ_HANDLE * req_handl
     {
       req_handle->unsent_uploads = (long long *) CALLOC (req_handle->num_bind, sizeof (long long));
       req_handle->bound_uploads = (long long *) CALLOC (req_handle->num_bind, sizeof (long long));
+      req_handle->executed_uploads = (long long *) CALLOC (req_handle->num_bind, sizeof (long long));
     }
   if (error >= 0 && req_handle->unsent_uploads != NULL && req_handle->bound_uploads != NULL)
     {

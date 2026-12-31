@@ -1477,6 +1477,10 @@ execute_end:
     {
       /* the CAS holds the uploads it bound now, and releases them with the statement */
       memset (req_handle->unsent_uploads, 0, sizeof (long long) * req_handle->num_bind);
+      if (req_handle->bound_uploads != NULL && req_handle->executed_uploads != NULL)
+	{
+	  memcpy (req_handle->executed_uploads, req_handle->bound_uploads, sizeof (long long) * req_handle->num_bind);
+	}
     }
 
   if (error == CCI_ER_QUERY_TIMEOUT && con_handle->disconnect_on_query_timeout)
@@ -7547,8 +7551,10 @@ cci_internal_lob_open (int mapped_conn_id, const char *locator, int locator_len,
     {
       if (NEED_TO_RECONNECT (con_handle, error))
 	{
-	  /* Finally, reset_connect will return ER_TIMEOUT */
+	  /* the reconnect takes at most login_timeout, as cci_connect () does */
+	  SET_START_TIME_FOR_LOGIN (con_handle);
 	  error = reset_connect (con_handle, NULL, &(con_handle->err_buf));
+	  RESET_START_TIME (con_handle);
 	  if (error != CCI_ER_NO_ERROR)
 	    {
 	      break;
