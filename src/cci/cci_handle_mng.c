@@ -767,11 +767,55 @@ hm_req_handle_free (T_CON_HANDLE * con_handle, T_REQ_HANDLE * req_handle)
   FREE_MEM (req_handle);
 }
 
+/*
+ * hm_pool_remove_statements () - Take the request handles that are about to be freed out of the statement pool
+ *   unholdable_only(in): only those that are not holdable, as hm_req_handle_free_all_unholdable () frees; otherwise
+ *                        every one, as hm_req_handle_free_all () frees
+ *
+ * Note: the statement pool of a data source points at request handles from the list of the closed statements, with the
+ *       hash that finds them by their SQL, and from the list of the statements in use. With STATEMENT_POOLING=OFF the
+ *       end of a transaction frees request handles, the pooled ones too. One left in the pool would be read as freed
+ *       memory, and its number, given to the next statement prepared, would make the pool return that statement for
+ *       the SQL of the freed one.
+ */
+static void
+hm_pool_remove_statements (T_CON_HANDLE * con_handle, bool unholdable_only)
+{
+  T_REQ_HANDLE *statement, *next;
+
+  for (statement = con_handle->pool_lru_head; statement != NULL; statement = next)
+    {
+      next = (T_REQ_HANDLE *) statement->next;
+      if (unholdable_only && (statement->prepare_flag & CCI_PREPARE_HOLDABLE) != 0)
+	{
+	  continue;
+	}
+
+      /* no entry for a statement that was not closed when its connection was given back: it is on this list only */
+      cci_mht_rem (con_handle->stmt_pool, statement->sql_text, true, true);
+      hm_pool_drop_node_from_list (&con_handle->pool_lru_head, &con_handle->pool_lru_tail, statement);
+      con_handle->open_prepared_statement_count--;
+    }
+
+  for (statement = con_handle->pool_use_head; statement != NULL; statement = next)
+    {
+      next = (T_REQ_HANDLE *) statement->next;
+      if (unholdable_only && (statement->prepare_flag & CCI_PREPARE_HOLDABLE) != 0)
+	{
+	  continue;
+	}
+
+      hm_pool_drop_node_from_list (&con_handle->pool_use_head, &con_handle->pool_use_tail, statement);
+    }
+}
+
 void
 hm_req_handle_free_all (T_CON_HANDLE * con_handle)
 {
   int i;
   T_REQ_HANDLE *req_handle = NULL;
+
+  hm_pool_remove_statements (con_handle, false);
 
   for (i = 0; i < con_handle->max_req_handle; i++)
     {
@@ -792,6 +836,8 @@ hm_req_handle_free_all_unholdable (T_CON_HANDLE * con_handle)
 {
   int i;
   T_REQ_HANDLE *req_handle = NULL;
+
+  hm_pool_remove_statements (con_handle, true);
 
   for (i = 0; i < con_handle->max_req_handle; i++)
     {
