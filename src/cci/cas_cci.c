@@ -5344,6 +5344,8 @@ cas_connect_internal (T_CON_HANDLE * con_handle, T_CCI_ERROR * err_buf, int *con
   con_handle->con_status = CCI_CON_STATUS_OUT_TRAN;
   hm_stream_handle_clear (con_handle);
   con_handle->deferred_close_handle_count = 0;
+  /* the answer deadline was for the connection that is gone, whichever path closed it, not for the new one */
+  con_handle->answer_deadline = 0;
 
   if (con_handle->alter_host_count == 0)
     {

@@ -1316,6 +1316,7 @@ net_recv_stream (T_CON_HANDLE * con_handle, unsigned char *ip_addr, int port, ch
 #endif
   int n;
   int deadline_left;
+  int wait_msec = 0;	/* how long this select / poll waits */
   bool retry = false;
   bool is_cas_busy = false;
   T_BROKER_VERSION broker_ver;
@@ -1352,6 +1353,7 @@ net_recv_stream (T_CON_HANDLE * con_handle, unsigned char *ip_addr, int port, ch
 	      tv.tv_sec = deadline_left / 1000;
 	      tv.tv_usec = (deadline_left % 1000) * 1000;
 	    }
+	  wait_msec = tv.tv_sec * 1000 + tv.tv_usec / 1000;
 
 	  n = select (con_handle->sock_fd + 1, &rfds, NULL, NULL, &tv);
 
@@ -1372,6 +1374,7 @@ net_recv_stream (T_CON_HANDLE * con_handle, unsigned char *ip_addr, int port, ch
 	    {
 	      polling_timeout = deadline_left;
 	    }
+	  wait_msec = polling_timeout;
 
 	  n = poll (po, 1, polling_timeout);
 
@@ -1386,7 +1389,8 @@ net_recv_stream (T_CON_HANDLE * con_handle, unsigned char *ip_addr, int port, ch
 
 	      if (timeout > 0)
 		{
-		  timeout -= SOCKET_TIMEOUT;
+		  /* the answer deadline may have shortened the wait, and been cleared since */
+		  timeout -= wait_msec;
 		  if (timeout <= 0)
 		    {
 		      assert (tot_read_len == 0 || size == tot_read_len);
