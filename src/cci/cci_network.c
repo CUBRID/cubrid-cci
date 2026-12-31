@@ -64,6 +64,7 @@
  ************************************************************************/
 
 #include "cci_common.h"
+#include "base_error_code.h"
 #include "cas_cci.h"
 #include "cci_log.h"
 #include "cci_network.h"
@@ -143,6 +144,7 @@ static void set_socket_io_timeout (SOCKET sock_fd, int timeout_msec);
 static bool ssl_timed_out (SSL * ssl, int ret);
 static const char *ssl_handshake_failure_reason (void);
 static bool keeps_tran_on_error (char func_code);
+static bool download_error_commits (char func_code, int err_code);
 /************************************************************************
  * INTERFACE VARIABLES							*
  ************************************************************************/
@@ -655,6 +657,46 @@ keeps_tran_on_error (char func_code)
 	  || func_code == CAS_FC_CLOSE_REQ_HANDLE || func_code == CAS_FC_CURSOR_CLOSE);
 }
 
+/* the CAS settles the auto-commit of a failed download as a commit (ux_stream_settle_release () in the engine), except
+ * when the server has rolled the transaction back already. A lock timeout or an interrupt of CAS_FC_INTERNAL_LOB_READ
+ * can have ended in a rollback too (cas_apply_stmt_fail ()), which the reply does not tell, so it counts as one. */
+static bool
+download_error_commits (char func_code, int err_code)
+{
+  switch (func_code)
+    {
+    case CAS_FC_STREAM_READ_OPEN:
+    case CAS_FC_STREAM_READ:
+    case CAS_FC_STREAM_RELEASE:
+    case CAS_FC_INTERNAL_LOB_READ:
+      break;
+    default:
+      return false;
+    }
+
+  switch (err_code)
+    {
+    case ER_LK_UNILATERALLY_ABORTED:
+    case ER_TM_SERVER_DOWN_UNILATERALLY_ABORTED:
+    case ER_NET_SERVER_CRASHED:
+    case ER_OBJ_NO_CONNECT:
+    case ER_BO_CONNECT_FAILED:
+    case ER_NET_CANT_CONNECT_SERVER:
+      return false;
+    case ER_INTERRUPTED:
+    case ER_LK_OBJECT_TIMEOUT_SIMPLE_MSG:
+    case ER_LK_OBJECT_TIMEOUT_CLASS_MSG:
+    case ER_LK_OBJECT_TIMEOUT_CLASSOF_MSG:
+    case ER_LK_PAGE_TIMEOUT:
+    case ER_LK_OBJECT_DL_TIMEOUT_SIMPLE_MSG:
+    case ER_LK_OBJECT_DL_TIMEOUT_CLASS_MSG:
+    case ER_LK_OBJECT_DL_TIMEOUT_CLASSOF_MSG:
+      return func_code != CAS_FC_INTERNAL_LOB_READ;
+    default:
+      return true;
+    }
+}
+
 int
 net_send_msg (T_CON_HANDLE * con_handle, char *msg, int size)
 {
@@ -843,14 +885,14 @@ net_recv_msg_timeout (T_CON_HANDLE * con_handle, char **msg, int *msg_size, T_CC
 	  int err_code = 0;
 	  int err_msg_size;
 
-	  if (!keeps_tran_on_error (con_handle->last_func_code) && !con_handle->upload_owes_nothing)
-	    {
-	      hm_follow_auto_end_tran (con_handle, true);
-	    }
-
 	  memcpy ((char *) &err_code, tmp_p + CAS_PROTOCOL_ERR_CODE_INDEX, CAS_PROTOCOL_ERR_CODE_SIZE);
 	  err_code = ntohl (err_code);
 	  err_code = convert_error_by_version (con_handle, result_code, err_code);
+	  if (!keeps_tran_on_error (con_handle->last_func_code) && !con_handle->upload_owes_nothing
+	      && !download_error_commits (con_handle->last_func_code, err_code))
+	    {
+	      hm_follow_auto_end_tran (con_handle, true);
+	    }
 	  if (result_code == DBMS_ERROR_INDICATOR)
 	    {
 	      err_msg_size =
