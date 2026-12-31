@@ -105,6 +105,9 @@
 #define CCI_GET_RESULT_INFO_CHARSET(RES_INFO, INDEX)	\
 		(((T_CCI_COL_INFO*) (RES_INFO))[(INDEX) - 1].charset)
 
+#define CCI_GET_RESULT_INFO_IS_INVISIBLE(RES_INFO, INDEX)	\
+		(((T_CCI_COL_INFO*) (RES_INFO))[(INDEX) - 1].is_invisible)
+
 #define CCI_IS_SET_TYPE(TYPE)	\
 	(((((TYPE) & CCI_CODE_COLLECTION) == CCI_CODE_SET) || ((TYPE) == CCI_U_TYPE_SET)) ? 1 : 0)
 
@@ -157,6 +160,10 @@
 #define CCI_PREPARE_QUERY_INFO          0x04
 #define CCI_PREPARE_HOLDABLE		0x08
 #define CCI_PREPARE_XASL_CACHE_PINNED 	0x10
+/* PROTOCOL_V13: "*" expands to the invisible columns too, and the result info tells which columns are invisible
+ * (CCI_GET_RESULT_INFO_IS_INVISIBLE).  A broker older than PROTOCOL_V13 ignores it: such a server has no invisible
+ * column. */
+#define CCI_PREPARE_INCLUDE_INVISIBLE	0x20
 #define CCI_PREPARE_CALL		0x40
 
 #define CCI_EXEC_ASYNC			0x01	/* obsoleted */
@@ -729,6 +736,7 @@ typedef struct
   char is_reverse_unique;
   char is_shared;
   int charset;
+  char is_invisible;		/* 1 for an invisible column; only a CCI_PREPARE_INCLUDE_INVISIBLE prepare sets it */
 } T_CCI_COL_INFO;
 
 typedef enum
