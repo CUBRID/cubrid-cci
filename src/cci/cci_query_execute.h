@@ -59,6 +59,9 @@
  * EXPORTED DEFINITIONS							*
  ************************************************************************/
 
+/* STREAM_KIND_INTERNAL_LOB, as the engine's internal_lob_stream_kind.h defines it */
+#define STREAM_KIND_INTERNAL_LOB 1
+
 #define BIND_PTR_STATIC		0
 #define BIND_PTR_DYNAMIC	1
 

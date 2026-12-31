@@ -976,6 +976,8 @@ qe_prepare_and_execute (T_REQ_HANDLE * req_handle, T_CON_HANDLE * con_handle, ch
   req_handle->cursor_pos = 0;
   req_handle->is_closed = 0;
   req_handle->valid = 1;
+  /* the auto-commit of this reply has already freed the server handle it gave, which is not holdable */
+  hm_follow_auto_end_tran (con_handle, false);
   req_handle->is_from_current_transaction = 1;
 
   if (req_handle->stmt_type == CUBRID_STMT_SELECT)
@@ -8186,6 +8188,9 @@ qe_stream_init (T_CON_HANDLE * con_handle, int stream_kind, const char *config, 
   ADD_ARG_BYTES (&net_buf, &flags, 1);
   ADD_ARG_BYTES (&net_buf, data, data_len);
 
+  /* an internal LOB upload does no work in the transaction until its END, and the CAS rolls back for none of its
+   * failures: set before the open, whose own failure is one of them */
+  con_handle->upload_owes_nothing = (was_out_of_tran && stream_kind == STREAM_KIND_INTERNAL_LOB);
   err_code = qe_stream_request (con_handle, &net_buf, &result_msg, &result_msg_size, err_buf);
   if (flags & CAS_STREAM_FLAG_FINAL)
     {
@@ -8207,11 +8212,24 @@ qe_stream_abort (T_CON_HANDLE * con_handle, T_CCI_ERROR * err_buf)
 {
   T_NET_BUF net_buf;
   char func_code = CAS_FC_STREAM_ABORT;
+  int err_code;
+  bool owes_nothing = con_handle->upload_owes_nothing;
 
   net_buf_init (&net_buf);
   net_buf_cp_str (&net_buf, &func_code, 1);
 
-  return qe_stream_request (con_handle, &net_buf, NULL, NULL, err_buf);
+  err_code = qe_stream_request (con_handle, &net_buf, NULL, NULL, err_buf);
+  /* An abort that succeeds may still roll back: the auto-commit an upload's open deferred to its END, or the one a
+   * download closed while the upload was open left to it, is paid as a rollback. The reply does not tell which, so it
+   * is taken as a rollback, unless an internal LOB upload, which defers no auto-commit, was opened out of a
+   * transaction and only its own requests followed. */
+  con_handle->upload_owes_nothing = false;
+  if (!owes_nothing)
+    {
+      hm_follow_auto_end_tran (con_handle, true);
+    }
+
+  return err_code;
 }
 
 /* *result gets the value the kind defines, such as the rows COPY loaded */
