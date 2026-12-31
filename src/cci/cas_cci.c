@@ -738,6 +738,8 @@ cci_disconnect (int mapped_conn_id, T_CCI_ERROR * err_buf)
       if (con_handle->broker_info[BROKER_INFO_CCI_PCONNECT])
 	{
 	  cci_end_tran_internal (con_handle, CCI_TRAN_ROLLBACK);
+	  /* the answer deadline was for this user of the connection, not for the one that gets it from the pool */
+	  con_handle->answer_deadline = 0;
 
 	  MUTEX_LOCK (con_handle_table_mutex);
 	  if ((con_handle->id >= 1 && con_handle->id <= MAX_CON_HANDLE) && hm_put_con_to_pool (con_handle->id) >= 0)
@@ -785,6 +787,49 @@ cci_cancel (int mapped_conn_id)
   API_ELOG (con_handle, error);
 
   return error;
+}
+
+/*
+ * cci_set_answer_deadline () - limit how long the requests of a connection wait for their answers
+ *   return: CCI_ER_NO_ERROR, or an error when the connection is closed already
+ *   mapped_conn_id(in):
+ *   timeout_msec(in): time from now, 0 to remove the limit. A limit set before that ends earlier stays.
+ *
+ * Note: Like cci_cancel (), it may be called while another thread waits in a request of the connection, and is meant
+ *       for what cci_cancel () cannot end: a CAS that itself gets no answer from its server. The waiting thread looks
+ *       at the limit at least every 5 seconds. Past it the request fails with CCI_ER_QUERY_TIMEOUT and the connection
+ *       is closed, as its answer may still come. What the request did on the server is then unknown. The limit ends
+ *       with the connection: one that a later request opens has none, nor has a pooled connection (CCI_PCONNECT, a
+ *       datasource) after cci_disconnect ().
+ *       The caller sees to it that the handle is not disconnected during this call.
+ */
+int
+cci_set_answer_deadline (int mapped_conn_id, int timeout_msec)
+{
+  T_CON_HANDLE *con_handle = NULL;
+  int error;
+
+  error = hm_get_connection_force (mapped_conn_id, &con_handle);
+  if (error != CCI_ER_NO_ERROR)
+    {
+      return error;
+    }
+
+  if (timeout_msec <= 0 || IS_INVALID_SOCKET (con_handle->sock_fd))
+    {
+      con_handle->answer_deadline = 0;
+    }
+  else
+    {
+      INT64 deadline = net_clock_msec () + timeout_msec;
+
+      if (con_handle->answer_deadline == 0 || deadline < con_handle->answer_deadline)
+	{
+	  con_handle->answer_deadline = deadline;
+	}
+    }
+
+  return IS_INVALID_SOCKET (con_handle->sock_fd) ? CCI_ER_COMMUNICATION : CCI_ER_NO_ERROR;
 }
 
 static int
@@ -5308,6 +5353,8 @@ cas_connect_internal (T_CON_HANDLE * con_handle, T_CCI_ERROR * err_buf, int *con
   con_handle->con_status = CCI_CON_STATUS_OUT_TRAN;
   hm_stream_handle_clear (con_handle);
   con_handle->deferred_close_handle_count = 0;
+  /* the answer deadline was for the connection that is gone, whichever path closed it, not for the new one */
+  con_handle->answer_deadline = 0;
 
   if (con_handle->alter_host_count == 0)
     {
@@ -5659,6 +5706,11 @@ get_new_connection (char *ip, int port, char *db_name, char *db_user, char *dbpa
   if (con_handle == NULL)
     {
       con_handle = hm_con_handle_alloc (ip, port, db_name, db_user, dbpasswd, sslmode > CCI_SSLMODE_DISABLED);
+    }
+  else
+    {
+      /* a connection from the pool (CCI_PCONNECT) starts without the answer deadline of its previous user */
+      con_handle->answer_deadline = 0;
     }
 
   MUTEX_UNLOCK (con_handle_table_mutex);
@@ -6704,6 +6756,9 @@ cci_datasource_release_internal (T_CCI_DATASOURCE * ds, T_CON_HANDLE * con_handl
     {
       qe_close_req_handle_all (con_handle);
     }
+
+  /* the answer deadline was for this user of the connection, not for the one that borrows it next */
+  con_handle->answer_deadline = 0;
 
   /* critical section begin */
   pthread_mutex_lock ((pthread_mutex_t *) ds->mutex);

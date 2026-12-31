@@ -92,6 +92,7 @@ extern int net_send_file (SOCKET sock_fd, char *filename, int filesize);
 extern int net_recv_file (SOCKET sock_fd, int port, int file_size, int out_fd);
 #endif
 extern int net_cancel_request (T_CON_HANDLE * con_handle);
+extern INT64 net_clock_msec (void);
 extern int net_check_cas_request (T_CON_HANDLE * con_handle);
 extern bool net_peer_alive (unsigned char *ip_addr, int port, int timeout_msec);
 extern bool net_check_broker_alive (unsigned char *ip_addr, int port, int timeout_msec, char useSSL);

@@ -314,6 +314,8 @@ typedef struct
   /* to check timeout */
   struct timeval start_time;	/* function start time to check timeout */
   int current_timeout;		/* login_timeout or query_timeout */
+  volatile INT64 answer_deadline;	/* when a wait for an answer gives up and closes the connection (net_clock_msec ()),
+					 * 0 if never. Another thread may set it during the wait: cci_set_answer_deadline () */
   int deferred_max_close_handle_count;
   int *deferred_close_handle_list;
   int deferred_close_handle_count;
