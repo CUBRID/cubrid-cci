@@ -1187,6 +1187,12 @@ get_pm_offset (char *str, int hh)
       return 12;
     }
 
+  if ((((len > 2) && (*(str + 2) == ' ')) || (len == 2))
+      && ((((*str) == 'a') || ((*str) == 'A')) && ((*(str + 1) == 'm') || (*(str + 1) == 'M'))) && (hh == 12))
+    {
+      return -12;
+    }
+
   return 0;
 }
 
